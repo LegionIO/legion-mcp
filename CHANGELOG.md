@@ -1,5 +1,10 @@
 # legion-mcp Changelog
 
+## [0.9.4] - 2026-12-19
+
+### Fixed
+- Convert quoted decimal integers for integer tool arguments before SDK validation and dispatch. Preserve strings, ambiguous unions and the original request.
+
 ## [0.9.3] - 2026-11-06
 
 ### Security

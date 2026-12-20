@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/mcp/tool_input_schema'
+
 module Legion
   module MCP
     class ToolAdapter < ::MCP::Tool # rubocop:disable Metrics/ClassLength
@@ -15,31 +17,24 @@ module Legion
         def from_legion_tool(tool_class)
           safe_name = sanitize_tool_name(tool_class.tool_name)
           log.debug("[mcp][adapter] action=from_legion_tool tool=#{safe_name}")
-          Class.new(::MCP::Tool) do
-            tool_name safe_name
-            description tool_class.description
-            input_schema(tool_class.input_schema || { properties: {} })
-
-            define_singleton_method(:legion_tool_class) { tool_class }
-
-            define_singleton_method(:call) do |**params|
-              result = tool_class.call(**params)
-              if result.is_a?(Hash) && result[:content]
-                content = result[:content].map do |c|
-                  { type: c[:type] || 'text', text: c[:text] || '' }
-                end
-                ::MCP::Tool::Response.new(content, error: result[:error] || false)
-              else
-                text = result.is_a?(String) ? result : Legion::JSON.dump(result)
-                error = result.is_a?(Hash) ? !!result[:error] : false
-                ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error)
+          adapter = build_adapter(name: safe_name, description: tool_class.description, schema: tool_class.input_schema) do |arguments|
+            result = tool_class.call(**arguments)
+            if result.is_a?(Hash) && result[:content]
+              content = result[:content].map do |c|
+                { type: c[:type] || 'text', text: c[:text] || '' }
               end
-            rescue StandardError => e
-              Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
-                                                           operation: 'legion.mcp.tool_adapter.from_legion_tool')
-              ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump({ error: e.message }) }], error: true)
+              ::MCP::Tool::Response.new(content, error: result[:error] || false)
+            else
+              text = result.is_a?(String) ? result : Legion::JSON.dump(result)
+              ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: result.is_a?(Hash) && result[:error])
             end
+          rescue StandardError => e
+            Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
+                                                         operation: 'legion.mcp.tool_adapter.from_legion_tool')
+            ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump({ error: e.message }) }], error: true)
           end
+          adapter.define_singleton_method(:legion_tool_class) { tool_class }
+          adapter
         end
 
         # Builds an MCP tool from a Settings::Extensions registry entry hash.
@@ -56,6 +51,17 @@ module Legion
         end
 
         private
+
+        def build_adapter(name:, description:, schema:, **, &handler)
+          adapter = Class.new(::MCP::Tool)
+          adapter.tool_name(name)
+          adapter.description(description)
+          adapter.input_schema(Legion::MCP::ToolInputSchema.wrap(schema: schema || { properties: {} }))
+          adapter.define_singleton_method(:call) do |**params|
+            handler.call(Legion::MCP::ToolInputSchema.normalize(arguments: params, schema: input_schema))
+          end
+          adapter
+        end
 
         def dispatch_tool_class(klass, name, args)
           if klass.respond_to?(:call)
@@ -107,34 +113,25 @@ module Legion
                     "dispatch_type=#{entry[:dispatch_type]}")
           entry_desc   = entry[:description] || ''
           entry_schema = entry[:input_schema].is_a?(Hash) ? entry[:input_schema] : { properties: {} }
-          entry_ref    = entry
-          adapter      = self
+          adapter = build_adapter(name: entry_name, description: entry_desc, schema: entry_schema) do |args|
+            result = if entry[:dispatch_type] == :mcp_remote
+                       server_name = entry[:mcp_server] || entry[:extension]&.sub(/\Amcp:/, '')
+                       conn = Legion::MCP::Client::Pool.connection_for(server_name)
+                       raise "MCP server #{server_name} not available" unless conn
 
-          Class.new(::MCP::Tool) do
-            tool_name entry_name
-            description entry_desc
-            input_schema(entry_schema)
-
-            define_singleton_method(:legion_tool_entry) { entry_ref }
-
-            define_singleton_method(:call) do |**args|
-              result = if entry_ref[:dispatch_type] == :mcp_remote
-                         server_name = entry_ref[:mcp_server] || entry_ref[:extension]&.sub(/\Amcp:/, '')
-                         conn = Legion::MCP::Client::Pool.connection_for(server_name)
-                         raise "MCP server #{server_name} not available" unless conn
-
-                         conn.call_tool(name: entry_ref[:name], arguments: args,
-                                        context: TracingContext.current)
-                       else
-                         adapter.send(:dispatch_tool_class, entry_ref[:tool_class], entry_ref[:name], args)
-                       end
-              adapter.send(:result_to_response, result)
-            rescue StandardError => e
-              Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
-                                                           operation: 'legion.mcp.tool_adapter.build_from_metadata')
-              ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump({ error: e.message }) }], error: true)
-            end
+                       conn.call_tool(name: entry[:name], arguments: args,
+                                      context: TracingContext.current)
+                     else
+                       dispatch_tool_class(entry[:tool_class], entry[:name], args)
+                     end
+            result_to_response(result)
+          rescue StandardError => e
+            Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
+                                                         operation: 'legion.mcp.tool_adapter.build_from_metadata')
+            ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump({ error: e.message }) }], error: true)
           end
+          adapter.define_singleton_method(:legion_tool_entry) { entry }
+          adapter
         end
       end
     end

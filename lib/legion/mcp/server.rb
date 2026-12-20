@@ -310,7 +310,7 @@ module Legion
                          add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
                          error_tool_response("Permission denied for tool: #{request[:name]}")
                        else
-                         super(request, **options)
+                         super(server_mod.send(:normalize_tool_request, request: request, tool: tool), **options)
                        end
               elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - start_time) * 1000).round(1)
 
@@ -323,6 +323,17 @@ module Legion
               TracingContext.clear
             end
           end
+        end
+
+        # Built-in and discovered tools use the SDK directly. Adapters also
+        # run in request-local SDK servers and handle their own normalization.
+        def normalize_tool_request(request:, tool:, **)
+          return request unless tool && request[:arguments].is_a?(Hash)
+
+          schema = tool.input_schema
+          return request unless schema.instance_of?(::MCP::Tool::InputSchema)
+
+          request.merge(arguments: Legion::MCP::ToolInputSchema.normalize(arguments: request[:arguments], schema: schema))
         end
 
         def emit_server_audit(context:, params:, result:, request_id:, exchange_id:, tool_call_id:, duration_ms:) # rubocop:disable Metrics/ParameterLists
