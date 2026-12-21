@@ -83,6 +83,8 @@ Remote tools are separate registry entries created by the federation client with
 
 Every MCP tool descriptor has an `inputSchema`. Deferred descriptors may omit optional metadata, but they do not omit the schema or required arguments.
 
+When a tool declares an integer argument, Legion accepts a quoted decimal integer such as `"2"` and passes `2` to the handler. The same rule applies to declared object properties and array items. Numeric identifiers stay strings when the schema permits strings. The MCP SDK still enforces required fields, ranges, enums and other constraints.
+
 ## Tool dispatch and resources
 
 The server builds MCP tools from three sources:
