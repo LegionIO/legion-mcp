@@ -60,7 +60,7 @@ RSpec.describe Legion::MCP do
       expect(Legion::MCP::Server).to have_received(:build).once
       expect(Legion::MCP::EmbeddingIndex).to be_populated
     ensure
-      release << true
+      release&.push(true)
       first&.join(3)
       second&.join(3)
       Legion::MCP::EmbeddingIndex.reset!
@@ -89,7 +89,7 @@ RSpec.describe Legion::MCP do
       allow(Legion::MCP::Server).to receive(:build).and_return(fresh)
       expect(described_class.server).to equal(fresh)
     ensure
-      release << true
+      release&.push(true)
       first&.join(3)
       reset&.join(3)
     end
