@@ -35,26 +35,10 @@ module Legion
         return slot.value! if slot.complete?
         raise ThreadError, 'Recursive MCP server construction' if Thread.current[:legion_mcp_build].equal?(slot)
 
-        # IVar claims construction atomically and executes the block outside its lock.
-        owner = false
-        slot.try_set do
-          owner = true
-          Thread.current[:legion_mcp_build] = slot
-          log.debug 'Building Legion::MCP server'
-          Legion::MCP::Server.build(warm_embeddings: false)
-        end
-        built = slot.value!
-        Legion::MCP::Server.populate_embedding_index if owner && @server.get.equal?(slot)
-        built
+        build_shared_server(slot: slot)
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'mcp.server')
         raise
-      ensure
-        if owner
-          Thread.current[:legion_mcp_build] = nil
-          slot.fail(ThreadError.new('MCP server construction interrupted')) unless slot.complete?
-          @server.compare_and_set(slot, Concurrent::IVar.new) if slot.rejected?
-        end
       end
 
       def server_for(token: nil, identity: nil)
@@ -77,6 +61,26 @@ module Legion
       end
 
       private
+
+      def build_shared_server(slot:, **)
+        # IVar claims construction atomically and executes the block outside its lock.
+        owner = false
+        slot.try_set do
+          owner = true
+          Thread.current[:legion_mcp_build] = slot
+          log.debug 'Building Legion::MCP server'
+          Legion::MCP::Server.build(warm_embeddings: false)
+        end
+        built = slot.value!
+        Legion::MCP::Server.populate_embedding_index if owner && @server.get.equal?(slot)
+        built
+      ensure
+        if owner
+          Thread.current[:legion_mcp_build] = nil
+          slot.fail(ThreadError.new('MCP server construction interrupted')) unless slot.complete?
+          @server.compare_and_set(slot, Concurrent::IVar.new) if slot.rejected?
+        end
+      end
 
       def resolve_identity(token)
         if Auth.auth_enabled? || (Auth.require_auth? && token)

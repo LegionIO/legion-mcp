@@ -52,7 +52,7 @@ RSpec.describe 'EmbeddingIndex integration' do
       expect(index.entry('current')).not_to be_nil
       expect(index.entry('previous')).to be_nil
     ensure
-      resume << true
+      resume&.push(true)
       stale&.join(3)
     end
 
@@ -107,7 +107,7 @@ RSpec.describe 'EmbeddingIndex integration' do
     index.reset!
     expect(read.call).to eq([nil, nil])
   ensure
-    release << true
+    release&.push(true)
     building&.join(3)
     reader&.join(3)
   end

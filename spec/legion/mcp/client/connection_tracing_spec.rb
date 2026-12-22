@@ -198,7 +198,7 @@ RSpec.describe 'Client connection tracing context' do
       conn.disconnect
       expect(mock_http_transport).to have_received(:close).once
     ensure
-      release << true
+      release&.push(true)
       worker&.join(2)
     end
   end

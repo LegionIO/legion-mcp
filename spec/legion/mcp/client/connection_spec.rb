@@ -271,7 +271,7 @@ RSpec.describe Legion::MCP::Client::Connection do
       expect(mock_transport).to have_received(:close).once
       expect(connection).not_to be_connected
     ensure
-      release << true
+      release&.push(true)
       worker&.join(2)
     end
 
@@ -297,7 +297,7 @@ RSpec.describe Legion::MCP::Client::Connection do
       release << true
       expect(worker.value).to eq([])
     ensure
-      release << true
+      release&.push(true)
       worker&.join(2)
     end
 
@@ -334,7 +334,7 @@ RSpec.describe Legion::MCP::Client::Connection do
         connection.disconnect
         expect(replacement_transport).to have_received(:close).once
       ensure
-        release << true
+        release&.push(true)
         worker&.join(2)
       end
     end

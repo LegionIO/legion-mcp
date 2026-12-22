@@ -61,7 +61,7 @@ RSpec.describe 'MCP Client boot' do
       expect(stopped.join(2)).to equal(stopped)
       expect(pool.connection_for(:retiring)).to be_nil
     ensure
-      resume << true
+      resume&.push(true)
       stopped&.join(3)
       lookup&.join(3)
       Legion::MCP::Client.shutdown
