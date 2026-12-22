@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'digest/sha2'
 require 'legion/mcp/embedding_index'
 
 RSpec.describe Legion::MCP::EmbeddingIndex do
@@ -23,6 +24,114 @@ RSpec.describe Legion::MCP::EmbeddingIndex do
   # ---------------------------------------------------------------------------
   # build_from_tool_data
   # ---------------------------------------------------------------------------
+
+  describe 'the host tool cache' do
+    let(:cache) { Class.new }
+    let(:llm) { Module.new }
+    let(:saved) { {} }
+    let(:served) { [] }
+    let(:identity) { { model: 'embedding-one', embedding_provenance: { space_id: 'space-1' } } }
+
+    before do
+      stub_const('Legion::Tools::EmbeddingCache', cache)
+      stub_const('Legion::LLM', llm)
+      allow(llm).to receive(:started?).and_return(true)
+      allow(llm).to receive(:embed) do |text, task: :document|
+        served << [task, text]
+        identity.merge(vector: [text.size.to_f, 1.0])
+      end
+      allow(cache).to receive(:content_hash) { |text| Digest::SHA256.hexdigest(text) }
+      allow(cache).to receive(:bulk_lookup) do |content_hashes:, model:|
+        saved.fetch(model, {}).slice(*content_hashes)
+      end
+      allow(cache).to receive(:bulk_store) do |entries|
+        expect(entries).to be_an(Array)
+        entries.each do |entry|
+          expect(entry.keys).to contain_exactly(:content_hash, :tool_name, :model, :vector)
+          (saved[entry.fetch(:model)] ||= {})[entry.fetch(:content_hash)] = entry.fetch(:vector)
+        end
+      end
+    end
+
+    it 'uses the first real document to identify the space, then looks up hashes and only stores misses' do
+      described_class.build_from_tool_data(tool_data)
+      expect(served.size).to eq(3)
+      expect(cache).to have_received(:bulk_lookup).with(content_hashes: saved.fetch('embedding-one').keys, model: 'embedding-one')
+      expect(cache).to have_received(:bulk_store).with(tool_data.map { |row| hash_including(tool_name: row[:name]) })
+      prior = described_class.entry('legion.get_status')[:vector]
+
+      described_class.reset!
+      served.clear
+      described_class.build_from_tool_data(tool_data)
+      expect(served).to eq([[:document, described_class.entry('legion.run_task')[:composite_text]]])
+      expect(described_class.entry('legion.get_status')[:vector]).to eq(prior)
+      expect(cache).to have_received(:bulk_store).once
+      expect(described_class.semantic_match('status')).not_to be_empty
+      expect(served.last).to eq([:query, 'status'])
+    end
+
+    it 'rebuilds changed inputs and drops tools removed from the registered set' do
+      described_class.build_from_tool_data(tool_data)
+      served.clear
+      subset = [tool_data.first, tool_data[1].merge(params: ['different'])]
+      described_class.build_from_tool_data(subset)
+      expect(served.size).to eq(2)
+      expect(served.last.last).to include('different')
+      expect(described_class.entry('legion.get_status')).to be_nil
+    end
+
+    it 'separates two revisions of a model even when the vector widths agree' do
+      described_class.build_from_tool_data(tool_data)
+      identity[:embedding_provenance] = { space_id: 'space-2' }
+      expect(described_class.semantic_match('status')).to be_empty
+      served.clear
+      described_class.build_from_tool_data(tool_data)
+      expect(served.size).to eq(3)
+      expect(saved.fetch('embedding-one').size).to eq(6)
+    end
+
+    it 'repairs bad cache values without mixing widths or nonfinite numbers' do
+      described_class.build_from_tool_data(tool_data)
+      vectors = saved.fetch('embedding-one')
+      keys = vectors.keys
+      vectors[keys[1]] = [1.0]
+      vectors[keys[2]] = [0.0, Float::NAN]
+      served.clear
+      described_class.build_from_tool_data(tool_data)
+      expect(served.size).to eq(3)
+      expect(vectors.values).to all(satisfy { |v| v.size == 2 && v.all?(&:finite?) })
+    end
+
+    it 'keeps anonymous injected vectors out of the host cache' do
+      described_class.build_from_tool_data(tool_data, embedder: fake_embedder)
+      expect(cache).not_to have_received(:bulk_lookup)
+      expect(cache).not_to have_received(:bulk_store)
+      expect(described_class.size).to eq(3)
+    end
+
+    it 'uses keyword discovery on an unavailable first routed result' do
+      allow(llm).to receive(:embed).and_return({ error: :unavailable })
+      described_class.build_from_tool_data(tool_data)
+      expect(described_class).not_to be_populated
+      expect(llm).to have_received(:embed).once
+      expect(cache).not_to have_received(:bulk_store)
+    end
+
+    it 'continues with valid vectors if an optional cache operation fails' do
+      allow(cache).to receive(:bulk_lookup).and_raise(IOError, 'offline')
+      allow(cache).to receive(:bulk_store).and_raise(IOError, 'offline')
+      allow(described_class).to receive(:handle_exception)
+      described_class.build_from_tool_data(tool_data)
+      expect(described_class.size).to eq(3)
+      expect(described_class).to have_received(:handle_exception).with(an_instance_of(IOError), level: :warn, operation: :mcp_embedding_lookup)
+      expect(described_class).to have_received(:handle_exception).with(an_instance_of(IOError), level: :warn, operation: :mcp_embedding_store)
+    end
+
+    it 'propagates a broken host cache API' do
+      allow(cache).to receive(:bulk_lookup).and_raise(ArgumentError, 'bad signature')
+      expect { described_class.build_from_tool_data(tool_data) }.to raise_error(ArgumentError, 'bad signature')
+    end
+  end
 
   describe '.build_from_tool_data' do
     it 'populates the index with correct size' do

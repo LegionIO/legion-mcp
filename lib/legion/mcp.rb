@@ -25,12 +25,16 @@ require_relative 'mcp/actors/self_generate_cycle' if defined?(Legion::Extensions
 
 module Legion
   module MCP
+    @server_lock = Mutex.new
+
     class << self
       include Legion::Logging::Helper
 
-      def server
-        log.debug 'Building Legion::MCP server' unless @server
-        @server ||= Server.build
+      def server(**)
+        @server_lock.synchronize do
+          log.debug 'Building Legion::MCP server' unless @server
+          @server ||= Legion::MCP::Server.build
+        end
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'mcp.server')
         raise
@@ -49,9 +53,11 @@ module Legion
         { error: e.message }
       end
 
-      def reset!
-        log.info 'Resetting Legion::MCP server cache' if @server
-        @server = nil
+      def reset!(**)
+        @server_lock.synchronize do
+          log.info 'Resetting Legion::MCP server cache' if @server
+          @server = nil
+        end
       end
 
       private

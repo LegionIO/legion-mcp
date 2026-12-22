@@ -10,6 +10,28 @@ RSpec.describe Legion::MCP do
   end
 
   describe '.server' do
+    it 'builds only once if prewarming and a client ask for the server together' do
+      entered = Queue.new
+      release = Queue.new
+      instance = Object.new
+      allow(Legion::MCP::Server).to receive(:build) do
+        entered << true
+        release.pop(timeout: 2)
+        instance
+      end
+      first = Thread.new { described_class.server }
+      expect(entered.pop(timeout: 2)).to be(true)
+      second = Thread.new { described_class.server }
+      expect(second.join(0.05)).to be_nil
+      release << true
+      expect([first.value, second.value]).to eq([instance, instance])
+      expect(Legion::MCP::Server).to have_received(:build).once
+    ensure
+      2.times { release << true }
+      first&.join(3)
+      second&.join(3)
+    end
+
     it 'returns a memoized MCP::Server' do
       s1 = described_class.server
       s2 = described_class.server
