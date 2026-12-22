@@ -4,7 +4,7 @@
 
 This gem is a **core Legion library**, not a LEX extension. It does not provide a general-purpose LLM host, an HTTP deployment platform, or a complete authentication/authorization deployment by itself.
 
-- **Source version:** 0.9.6
+- **Source version:** 0.9.7
 - **Ruby:** >= 3.4
 - **License:** Apache-2.0
 - **Source:** [LegionIO/legion-mcp](https://github.com/LegionIO/legion-mcp)
@@ -14,7 +14,7 @@ This gem is a **core Legion library**, not a LEX extension. It does not provide 
 Add the gem to the application bundle:
 
 ```ruby
-gem 'legion-mcp', '~> 0.9', '>= 0.9.6'
+gem 'legion-mcp', '~> 0.9', '>= 0.9.7'
 ```
 
 Then install:
@@ -119,8 +119,12 @@ Schema resolution is evaluated against the identity-scoped, governed tool regist
 
 ### Tool embedding reuse
 
-Concurrent calls to `Legion::MCP.server` share one server build. When Legion LLM
-is running, MCP embeds the first tool to identify the active model, embedding
+Concurrent calls to `Legion::MCP.server` share one SDK server build. The builder
+publishes the configured server before warming the embedding index. Other
+callers can use it during warmup. Readers use a complete snapshot of the index
+and its embedder while a replacement is built. Resetting the index discards pending results.
+
+When Legion LLM is running, MCP embeds the first tool to identify the active model, embedding
 space and vector width. It looks up the catalog in the optional host cache
 by content hash and model, then embeds only the remaining misses. A fully
 cached catalog needs one routed request, which the router may serve from
@@ -266,7 +270,9 @@ The client supports configured `stdio`, `http`, and `streamable_http` server ent
 }
 ```
 
-The registry APIs are available for application integration:
+Creating the local SDK server does not register remote clients. A host can load
+configured servers with `Client.boot` or add a server explicitly. Neither action
+opens the connection.
 
 ```ruby
 require 'legion/mcp'
@@ -282,13 +288,17 @@ Legion::MCP::Client.register(
 Legion::MCP::Client.shutdown
 ```
 
-`Pool.all_tools` is intended to fetch healthy-server catalogs and register
-remote entries as `:mcp_remote`. In the 0.9.3 wrapper, do not treat it as a
-working connectivity probe: the current pool/connection path can recursively
-lock while creating a connection, and the connection path does not perform the
-MCP SDK `connect` handshake before its first request. These are known
-federation limitations of this release, so test the selected MCP SDK transport
-and remote service in the target deployment before relying on federation.
+`Legion::MCP::Client::Pool.all_tools` lists tools from healthy servers and registers
+remote entries as `:mcp_remote`. With registered servers, the first listing and
+the first read after cache expiry run synchronously. During a refresh, concurrent
+readers get the last complete list, or an empty list
+if the first listing is still in progress. A pool reset detaches old connections
+before closing them. Shutdown and deregistration withdraw the registration first.
+
+If a tool call overlaps another operation on a connected HTTP client, the call uses
+a temporary session with its own trace headers. A busy stdio connection raises
+`Legion::MCP::Client::ConnectionError` because the child process has one response
+reader. Verify your selected transport with the remote service before deployment.
 
 ## Tiered routing and learned patterns
 

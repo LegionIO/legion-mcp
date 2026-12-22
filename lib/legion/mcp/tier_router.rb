@@ -157,12 +157,9 @@ module Legion
       end
 
       def try_semantic_lookup(normalized_intent, request_id: nil)
-        return nil unless defined?(Legion::MCP::EmbeddingIndex) && Legion::MCP::EmbeddingIndex.populated?
+        return nil unless defined?(Legion::MCP::EmbeddingIndex)
 
-        embedder = Legion::MCP::EmbeddingIndex.instance_variable_get(:@embedder)
-        return nil unless embedder
-
-        intent_vector = embedder.call(normalized_intent)
+        intent_vector = Legion::MCP::EmbeddingIndex.embedder&.call(normalized_intent)
         return nil unless intent_vector
 
         Patterns::Store.lookup_semantic(intent_vector, request_id: request_id)

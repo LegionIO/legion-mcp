@@ -1,7 +1,14 @@
 # frozen_string_literal: true
 
+require 'concurrent/atomic/atomic_reference'
+require 'concurrent/utility/monotonic_time'
+require 'legion/logging/helper'
+require 'legion/mcp/tracing_context'
+require 'legion/mcp/utils'
+require 'mcp'
 require 'securerandom'
 require 'shellwords'
+require 'timeout'
 
 module Legion
   module MCP
@@ -12,97 +19,66 @@ module Legion
         attr_reader :name, :transport_type, :config
 
         TOOL_CACHE_TTL = 300 # seconds
+        Snapshot = ::Data.define(:session, :tools, :expires_at, :pending, :verifying)
+        Session = Struct.new(:client, :transport, :headers, keyword_init: true)
+        SDK_ERRORS = [::MCP::Client::ServerError, ::MCP::Client::RequestHandlerError,
+                      ::MCP::Client::ValidationError, ::MCP::Client::PaginationLimitError].freeze
+        private_constant :Snapshot, :Session, :SDK_ERRORS
 
         def initialize(name:, transport:, **config)
           @name = name
           @transport_type = transport.to_sym
           @config = config
-          @tools_cache = nil
-          @tools_cached_at = nil
-          @connected = false
-          @mcp_client = nil
-          @mcp_transport = nil
-          @mutex = Mutex.new
+          @state = Concurrent::AtomicReference.new(disconnected)
         end
 
-        def connected?
-          @connected
+        def connected?(**)
+          !@state.get.session.nil?
         end
 
-        def connect
-          @mutex.synchronize do
-            return if @connected
+        def connect(**)
+          current = @state.get
+          return if current.session
 
-            log.info("[mcp] client.connect.start #{Utils.format_fields(connection: @name, transport: @transport_type,
-                                                                       config: @config.slice(:url, :command))}")
-            case @transport_type
-            when :stdio
-              connect_stdio
-            when :http, :streamable_http
-              connect_http
-            else
-              raise ArgumentError, "Unknown transport: #{@transport_type}"
-            end
+          ready = current.pending ? current : refresh(snapshot: current)
+          raise Legion::MCP::Client::ConnectionError, "Connection unavailable for #{@name}" unless ready.session
 
-            verify_connection!
-
-            @connected = true
-            log.info("[mcp] client.connect.complete #{Utils.format_fields(connection: @name, transport: @transport_type)}")
-          end
-        rescue StandardError => e
-          @connected = false
-          handle_exception(e, level: :error, operation: 'legion.mcp.client.connection.connect')
-          raise
+          log.info("[mcp] client.connect.complete connection=#{@name} transport=#{@transport_type}")
         end
 
-        def disconnect
+        def disconnect(**)
           log.debug("[mcp][client] action=disconnect connection=#{@name}")
-          @mutex.synchronize do
-            @mcp_transport&.close if @mcp_transport.respond_to?(:close)
-            @connected = false
-            @mcp_client = nil
-            @mcp_transport = nil
-            @tools_cache = nil
-          end
+          previous = @state.get_and_set(disconnected)
+          session = previous.session || previous.verifying
+          close_session(session: session) if session
         end
 
-        def tools(force_refresh: false)
-          @mutex.synchronize do
-            if !force_refresh && @tools_cache && @tools_cached_at &&
-               (Time.now - @tools_cached_at) < TOOL_CACHE_TTL
-              log.info("[mcp] client.tools.cache_hit #{Utils.format_fields(connection: @name, transport: @transport_type,
-                                                                           count: @tools_cache.size)}")
-              return @tools_cache
-            end
+        def tools(force_refresh: false, **)
+          current = @state.get
+          return current.tools if current.pending || (!force_refresh && current.expires_at > Concurrent.monotonic_time)
 
-            log.info("[mcp] client.tools.fetch.start #{Utils.format_fields(connection: @name, transport: @transport_type,
-                                                                           force_refresh: force_refresh)}")
-            @tools_cache = fetch_tools
-            @tools_cached_at = Time.now
-            log.info("[mcp] client.tools.fetch.complete #{Utils.format_fields(connection: @name, transport: @transport_type,
-                                                                              count: @tools_cache.size)}")
-            @tools_cache
-          end
+          refresh(snapshot: current).tools
         end
 
-        def call_tool(name:, arguments: {}, context: {})
-          connect unless connected?
-          exchange_id = TracingContext.generate_exchange_id
+        def call_tool(name:, arguments: {}, context: {}, **)
+          exchange_id = Legion::MCP::TracingContext.generate_exchange_id
 
-          log.info("[mcp] client.tool_call.start #{Utils.format_fields(
+          log.info("[mcp] client.tool_call.start #{Legion::MCP::Utils.format_fields(
             connection: @name, transport: @transport_type, tool_name: name,
             exchange_id: exchange_id, trace_id: context[:trace_id],
-            arguments: Utils.summarize_params(arguments)
+            arguments: Legion::MCP::Utils.summarize_params(arguments)
           )}")
 
           start_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-          result = execute_tool_call(name: name, arguments: arguments, context: context)
+          result = with_session do |session|
+            execute_tool_call(session: session, name: name, arguments: arguments, context: context)
+          end
           elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - start_time) * 1000).round(1)
 
-          log.info("[mcp] client.tool_call.complete #{Utils.format_fields(
+          log.info("[mcp] client.tool_call.complete #{Legion::MCP::Utils.format_fields(
             connection: @name, transport: @transport_type, tool_name: name,
             exchange_id: exchange_id, duration_ms: elapsed,
-            result: Utils.summarize_result(result)
+            result: Legion::MCP::Utils.summarize_result(result)
           )}")
 
           emit_client_audit(tool_name: name, arguments: arguments, result: result,
@@ -116,101 +92,156 @@ module Legion
 
         private
 
-        def connect_stdio
+        def disconnected
+          Snapshot.new(session: nil, tools: [].freeze, expires_at: 0, pending: false, verifying: nil)
+        end
+
+        # Publish a whole verified snapshot. An operation superseded by disconnect
+        # cannot restore the old transport or overwrite a later connection.
+        def refresh(snapshot:)
+          pending = snapshot.with(pending: true)
+          return @state.get unless @state.compare_and_set(snapshot, pending)
+
+          begin
+            pending = begin_verification(snapshot: pending) unless snapshot.session
+            return disconnected unless pending && @state.get.equal?(pending)
+
+            session = pending.session || pending.verifying
+            tools = session.client.tools.map do |tool|
+              { name: tool.name, description: tool.description, input_schema: tool.input_schema }.freeze
+            end.freeze
+            ready = snapshot.with(session: session, tools: tools, expires_at: Concurrent.monotonic_time + TOOL_CACHE_TTL)
+            @state.compare_and_set(pending, ready) ? ready : disconnected
+          rescue *SDK_ERRORS => e
+            action = snapshot.session ? 'tool listing' : 'handshake'
+            raise Legion::MCP::Client::ConnectionError, "MCP #{action} failed for #{@name}: #{e.message}"
+          ensure
+            restore_unpublished(pending: pending, snapshot: snapshot)
+          end
+        end
+
+        def restore_unpublished(pending:, snapshot:)
+          return unless pending && @state.compare_and_set(pending, snapshot)
+
+          discard(session: pending.verifying) if pending.verifying
+        end
+
+        # Disconnect can close a blocked first list without exposing an unverified client.
+        def begin_verification(snapshot:)
+          session = open_session
+          verifying = snapshot.with(verifying: session)
+          return verifying if @state.compare_and_set(snapshot, verifying)
+
+          discard(session: session)
+          nil
+        end
+
+        def open_session
+          log.debug("[mcp] client.connect.start connection=#{@name} transport=#{@transport_type}")
+          session = Session.new
+          session.transport = case @transport_type
+                              when :stdio then stdio_transport
+                              when :http, :streamable_http then http_transport(session: session)
+                              else raise ArgumentError, "Unknown transport: #{@transport_type}"
+                              end
+          session.client = ::MCP::Client.new(transport: session.transport)
+          session.client.connect
+          ready = session.freeze
+        ensure
+          discard(session: session) if session&.transport && !ready
+        end
+
+        def stdio_transport
           command = @config[:command]
           raise ArgumentError, 'stdio transport requires a :command config key' unless command
 
-          log.debug("[mcp][client] action=connect_stdio connection=#{@name}")
           parts = command.is_a?(Array) ? command : Shellwords.split(command)
-          cmd = parts.shift
-          @mcp_transport = ::MCP::Client::Stdio.new(command: cmd, args: parts)
-          @mcp_client = ::MCP::Client.new(transport: @mcp_transport)
+          ::MCP::Client::Stdio.new(command: parts.first, args: parts.drop(1))
         end
 
-        def connect_http
+        def http_transport(session:)
           url = @config[:url]
           raise ArgumentError, 'http transport requires a :url config key' unless url
 
-          log.debug("[mcp][client] action=connect_http connection=#{@name} url=#{url}")
-          @base_headers = (@config[:headers] || {}).dup
-          @base_headers['Authorization'] ||= @config[:auth] if @config[:auth]
-
-          @mcp_transport = ::MCP::Client::HTTP.new(url: url, headers: @base_headers)
-          @mcp_client = ::MCP::Client.new(transport: @mcp_transport)
+          headers = (@config[:headers] || {}).dup
+          headers['Authorization'] ||= @config[:auth] if @config[:auth]
+          ::MCP::Client::HTTP.new(url: url, headers: headers) { |http| session.headers = http.headers }
         end
 
-        def inject_trace_headers(context)
-          return unless http_transport? && traceable_context?(context)
+        def close_session(session:)
+          session.transport.close
+        rescue StandardError => e
+          # Faraday is optional and loaded lazily by the HTTP transport.
+          raise unless SDK_ERRORS.any? { |error| e.is_a?(error) } || (defined?(::Faraday::Error) && e.is_a?(::Faraday::Error))
 
-          headers = build_trace_headers(context)
-          @mcp_transport.instance_variable_set(:@headers, headers) if @mcp_transport.instance_variable_defined?(:@headers)
+          raise Legion::MCP::Client::ConnectionError, "MCP disconnect failed for #{@name}: #{e.message}"
         end
 
-        def http_transport?
-          %i[http streamable_http].include?(@transport_type) &&
-            @mcp_transport.respond_to?(:instance_variable_get)
+        def discard(session:)
+          close_session(session: session)
+        rescue Legion::MCP::Client::ConnectionError, IOError, SystemCallError, Timeout::Error => e
+          handle_exception(e, level: :warn, operation: 'mcp.client.connection.discard')
         end
 
-        def traceable_context?(context)
-          context.is_a?(Hash) && !context.empty? &&
-            (context[:trace_id] || context[:conversation_id])
+        def with_session(&)
+          current = @state.get
+          current = refresh(snapshot: current) unless current.session || current.pending
+          raise Legion::MCP::Client::ConnectionError, "Connection unavailable for #{@name}" unless current.session
+
+          active = current.with(pending: true)
+          return with_temporary_session(current: current, &) if current.pending || !@state.compare_and_set(current, active)
+
+          begin
+            result = yield current.session
+            ensure_current!(session: current.session)
+            result
+          ensure
+            @state.compare_and_set(active, current)
+          end
         end
 
-        def build_trace_headers(context)
-          headers = @base_headers&.dup || {}
-          headers['x-legion-trace-id'] = context[:trace_id] if context[:trace_id]
+        # Stdio has one response reader. Never start another process, wait
+        # behind discovery or let overlapping calls read each other's frames.
+        def with_temporary_session(current:)
+          ensure_current!(session: current.session)
+          raise Legion::MCP::Client::ConnectionError, "Stdio connection busy for #{@name}" if @transport_type == :stdio
+
+          temporary = open_session
+          ensure_current!(session: current.session)
+          result = yield temporary
+          ensure_current!(session: current.session)
+          result
+        ensure
+          discard(session: temporary) if temporary
+        end
+
+        def ensure_current!(session:)
+          return if @state.get.session.equal?(session)
+
+          raise Legion::MCP::Client::ConnectionError, "Connection changed for #{@name}"
+        end
+
+        def trace_headers(context:)
+          headers = {}
+          if context[:trace_id]
+            headers['x-legion-trace-id'] = context[:trace_id]
+            headers['traceparent'] = "00-#{context[:trace_id]}-#{SecureRandom.hex(8)}-01"
+          end
           headers['x-legion-conversation-id'] = context[:conversation_id] if context[:conversation_id]
-          headers['traceparent'] = "00-#{context[:trace_id]}-#{SecureRandom.hex(8)}-01" if context[:trace_id]
           headers
         end
 
-        # Verify the connection by requesting the tool list. This triggers
-        # the MCP initialize handshake on stdio transports and confirms the
-        # HTTP endpoint is reachable. The result seeds the tools cache.
-        def verify_connection!
-          log.debug("[mcp][client] action=verify_connection connection=#{@name}")
-          raw_tools = @mcp_client.tools
-          @tools_cache = raw_tools.map do |tool|
-            {
-              name:         tool.name,
-              description:  tool.description,
-              input_schema: tool.input_schema
-            }
+        def execute_tool_call(session:, name:, arguments:, context:)
+          if session.headers
+            trace = trace_headers(context: context)
+            previous = trace.keys.to_h { |key| [key, session.headers[key]] }
+            session.headers.update(trace)
           end
-          @tools_cached_at = Time.now
-        rescue ::MCP::Client::ServerError, ::MCP::Client::RequestHandlerError => e
-          handle_exception(e, level: :error, handled: false,
-                           operation: 'mcp.client.connection.verify_connection')
-          raise ConnectionError, "MCP handshake failed for #{@name}: #{e.message}"
-        end
 
-        def fetch_tools
-          connect unless connected?
-
-          log.debug("[mcp][client] action=fetch_tools connection=#{@name}")
-          raw_tools = @mcp_client.tools
-          raw_tools.map do |tool|
-            {
-              name:         tool.name,
-              description:  tool.description,
-              input_schema: tool.input_schema
-            }
-          end
-        rescue ::MCP::Client::ServerError, ::MCP::Client::RequestHandlerError => e
-          handle_exception(e, level: :warn, handled: false,
-                           operation: 'mcp.client.connection.fetch_tools')
-          raise ConnectionError, "Failed to fetch tools from #{@name}: #{e.message}"
-        end
-
-        def execute_tool_call(name:, arguments:, context: {})
-          connect unless connected?
-          inject_trace_headers(context)
-
-          log.debug("[mcp][client] action=execute_tool_call connection=#{@name} tool=#{name}")
-          response = @mcp_client.call_tool(name: name, arguments: arguments)
+          response = session.client.call_tool(name: name, arguments: arguments)
           result = response.is_a?(Hash) ? response['result'] || response : response
 
-          content = result.is_a?(Hash) ? result['content'] || result.fetch('content', []) : []
+          content = result.is_a?(Hash) ? result.fetch('content', []) : []
           is_error = result.is_a?(Hash) ? result.fetch('isError', false) : false
 
           { content: content, error: is_error }
@@ -218,9 +249,11 @@ module Legion
           handle_exception(e, level: :warn, operation: 'legion.mcp.client.connection.execute_tool_call')
           { content: [{ type: 'text', text: e.message }], error: true }
         rescue ::MCP::Client::RequestHandlerError => e
-          handle_exception(e, level: :warn, handled: false,
-                           operation: 'mcp.client.connection.execute_tool_call')
-          raise ConnectionError, "Tool call failed on #{@name}: #{e.message}"
+          raise Legion::MCP::Client::ConnectionError, "Tool call failed on #{@name}: #{e.message}"
+        ensure
+          previous&.each do |key, value|
+            value.nil? ? session.headers.delete(key) : session.headers[key] = value
+          end
         end
 
         def emit_client_audit(event)
@@ -238,7 +271,7 @@ module Legion
             server:          @name,
             transport:       @transport_type,
             arguments:       event[:arguments],
-            result:          Utils.summarize_result(result),
+            result:          Legion::MCP::Utils.summarize_result(result),
             status:          status,
             duration_ms:     event[:duration_ms],
             trace_id:        context[:trace_id],

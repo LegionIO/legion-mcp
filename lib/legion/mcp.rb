@@ -25,19 +25,36 @@ require_relative 'mcp/actors/self_generate_cycle' if defined?(Legion::Extensions
 
 module Legion
   module MCP
-    @server_lock = Mutex.new
+    @server = Concurrent::AtomicReference.new(Concurrent::IVar.new)
 
     class << self
       include Legion::Logging::Helper
 
       def server(**)
-        @server_lock.synchronize do
-          log.debug 'Building Legion::MCP server' unless @server
-          @server ||= Legion::MCP::Server.build
+        slot = @server.get
+        return slot.value! if slot.complete?
+        raise ThreadError, 'Recursive MCP server construction' if Thread.current[:legion_mcp_build].equal?(slot)
+
+        # IVar claims construction atomically and executes the block outside its lock.
+        owner = false
+        slot.try_set do
+          owner = true
+          Thread.current[:legion_mcp_build] = slot
+          log.debug 'Building Legion::MCP server'
+          Legion::MCP::Server.build(warm_embeddings: false)
         end
+        built = slot.value!
+        Legion::MCP::Server.populate_embedding_index if owner && @server.get.equal?(slot)
+        built
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'mcp.server')
         raise
+      ensure
+        if owner
+          Thread.current[:legion_mcp_build] = nil
+          slot.fail(ThreadError.new('MCP server construction interrupted')) unless slot.complete?
+          @server.compare_and_set(slot, Concurrent::IVar.new) if slot.rejected?
+        end
       end
 
       def server_for(token: nil, identity: nil)
@@ -54,10 +71,9 @@ module Legion
       end
 
       def reset!(**)
-        @server_lock.synchronize do
-          log.info 'Resetting Legion::MCP server cache' if @server
-          @server = nil
-        end
+        previous = @server.get_and_set(Concurrent::IVar.new)
+        log.info 'Resetting Legion::MCP server cache' if previous.fulfilled?
+        nil
       end
 
       private

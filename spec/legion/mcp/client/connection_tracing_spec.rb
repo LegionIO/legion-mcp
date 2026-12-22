@@ -5,7 +5,7 @@ require 'spec_helper'
 RSpec.describe 'Client connection tracing context' do
   let(:logger) { spy('logger') }
   let(:mock_transport) { instance_double(MCP::Client::Stdio, close: nil) }
-  let(:mock_client) { instance_double(MCP::Client) }
+  let(:mock_client) { instance_double(MCP::Client, connect: nil) }
   let(:trace_context) do
     {
       conversation_id: 'mcp_test-conv-123',
@@ -82,14 +82,19 @@ RSpec.describe 'Client connection tracing context' do
   end
 
   describe 'HTTP trace header injection' do
-    let(:mock_http_transport) { instance_double(MCP::Client::HTTP) }
+    let(:mock_http_transport) { instance_double(MCP::Client::HTTP, close: nil) }
+    let(:http_headers) { {} }
+    let(:sent) { [] }
 
     before do
-      allow(MCP::Client::HTTP).to receive(:new).and_return(mock_http_transport)
-      allow(MCP::Client).to receive(:new).and_return(mock_client)
-      allow(mock_http_transport).to receive(:instance_variable_defined?).with(:@headers).and_return(true)
-      allow(mock_http_transport).to receive(:instance_variable_set)
-      allow(mock_http_transport).to receive(:instance_variable_get).with(:@headers).and_return({})
+      allow(MCP::Client::HTTP).to receive(:new) do |url:, headers:, &configure|
+        configure.call(Struct.new(:headers).new(http_headers.merge!(headers)))
+        mock_http_transport
+      end
+      allow(mock_client).to receive(:call_tool) do
+        sent << http_headers.dup
+        { 'result' => { 'content' => [] } }
+      end
     end
 
     it 'injects trace headers for HTTP transport' do
@@ -100,8 +105,7 @@ RSpec.describe 'Client connection tracing context' do
 
       conn.call_tool(name: 'some_tool', arguments: {}, context: trace_context)
 
-      expect(mock_http_transport).to have_received(:instance_variable_set).with(
-        :@headers,
+      expect(sent).to contain_exactly(
         hash_including(
           'x-legion-trace-id' => trace_context[:trace_id],
           'x-legion-conversation-id' => trace_context[:conversation_id]
@@ -117,8 +121,7 @@ RSpec.describe 'Client connection tracing context' do
 
       conn.call_tool(name: 'some_tool', arguments: {}, context: trace_context)
 
-      expect(mock_http_transport).to have_received(:instance_variable_set).with(
-        :@headers,
+      expect(sent).to contain_exactly(
         hash_including('traceparent' => match(/\A00-#{'a' * 32}-[0-9a-f]{16}-01\z/))
       )
     end
@@ -134,16 +137,69 @@ RSpec.describe 'Client connection tracing context' do
       expect(result[:error]).to be(false)
     end
 
-    it 'skips header injection when context is empty' do
+    it 'does not retain one caller’s trace on later untraced requests' do
       conn = Legion::MCP::Client::Connection.new(
-        name: 'test-http', transport: :http, url: 'http://localhost:8080/mcp'
+        name: 'test-http', transport: :http, url: 'http://localhost:8080/mcp', headers: { 'X-Fixture' => 'base' }
       )
       conn.connect
 
+      conn.call_tool(name: 'some_tool', arguments: {}, context: trace_context)
       conn.call_tool(name: 'some_tool', arguments: {}, context: {})
 
-      # instance_variable_set should only be called during connect_http for @base_headers setup,
-      # not for trace header injection
+      expect(sent.first).to include('x-legion-trace-id' => trace_context[:trace_id])
+      expect(sent.last).to eq('X-Fixture' => 'base')
+      expect(http_headers).to eq('X-Fixture' => 'base')
+    end
+
+    it 'restores headers after an SDK error' do
+      conn = Legion::MCP::Client::Connection.new(name: 'test', transport: :http, url: 'http://localhost/mcp')
+      allow(mock_client).to receive(:call_tool).and_raise(MCP::Client::RequestHandlerError.new('failed', {}))
+      expect { conn.call_tool(name: 'sample', context: trace_context) }.to raise_error(Legion::MCP::Client::ConnectionError)
+      expect(http_headers).to be_empty
+    end
+
+    it 'confines an overlapping call to one temporary HTTP session and closes it on failure' do
+      other = instance_double(MCP::Client, connect: nil)
+      transport = instance_double(MCP::Client::HTTP, close: nil)
+      channels = []
+      allow(MCP::Client::HTTP).to receive(:new) do |url:, headers:, &configure|
+        channels << headers
+        configure.call(Struct.new(:headers).new(headers))
+        channels.size == 1 ? mock_http_transport : transport
+      end
+      allow(MCP::Client).to receive(:new).and_return(mock_client, other)
+      conn = Legion::MCP::Client::Connection.new(name: 'test', transport: :http, url: 'http://localhost/mcp')
+      conn.connect
+      entered = Queue.new
+      release = Queue.new
+      allow(mock_client).to receive(:tools) do
+        entered << true
+        release.pop
+        []
+      end
+      allow(other).to receive(:call_tool) do
+        expect(channels.first).to be_empty
+        expect(channels.last).to include('x-legion-trace-id' => trace_context[:trace_id])
+        raise MCP::Client::RequestHandlerError.new('failed', {})
+      end
+      worker = Thread.new { conn.tools(force_refresh: true) }
+      expect(entered.pop(timeout: 2)).to be(true)
+      Timeout.timeout(2) do
+        expect { conn.call_tool(name: 'sample', context: trace_context) }.to raise_error(Legion::MCP::Client::ConnectionError)
+      end
+      expect(other).to have_received(:call_tool).once
+      expect(other).to have_received(:connect).once
+      expect(mock_client).not_to have_received(:call_tool)
+      expect(transport).to have_received(:close).once
+      expect(mock_http_transport).not_to have_received(:close)
+      expect(channels).to eq([{}, {}])
+      release << true
+      expect(worker.value).to eq([])
+      conn.disconnect
+      expect(mock_http_transport).to have_received(:close).once
+    ensure
+      release << true
+      worker&.join(2)
     end
   end
 end

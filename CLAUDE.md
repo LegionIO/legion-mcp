@@ -122,13 +122,13 @@ that a successful server build makes it executable.
 - Runner catalog dispatch needs `Legion::Ingress`. Optional audit transport needs the transport
   classes loaded and a connected transport. Preserve the existing availability checks rather
   than making all optional integrations mandatory at require time.
-- Remote-server registration/configuration is not evidence of a working connection. Current
-  `Client::Connection` limitations with SDK 1.9: an unconnected `tools` call recursively acquires
-  the same mutex through `fetch_tools`/`connect` (`ThreadError`); explicit `connect` requests the
-  tool list without first calling the SDK client's `connect` (a connect-required error).
-  See [`client/connection.rb`](lib/legion/mcp/client/connection.rb). Do not present this wrapper
-  as a working federation quick-start. Connection lifecycle and actual SDK transport round
-  trips need smoke coverage; metadata or mocked client examples alone do not prove connectivity.
+- The shared server publishes its configured SDK instance before optional embedding warmup.
+  The embedding index publishes the callable and entries together. Read the current embedder
+  through `EmbeddingIndex.embedder` and run callbacks outside state locks.
+- [`Client::Connection`](lib/legion/mcp/client/connection.rb) connects the SDK before the
+  first tool listing. Concurrent readers can use the last complete catalog during a refresh.
+  Keep SDK calls and disconnects outside pool and connection locks. Exercise the actual SDK
+  with controlled transport responses before making claims about remote connectivity.
 
 Use `Legion::Logging::Helper` and `log.*`; every rescue must log/`handle_exception` or re-raise.
 Keep stdout free of application logs for stdio MCP: configure file logging before requiring

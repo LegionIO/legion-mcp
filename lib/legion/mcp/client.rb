@@ -21,10 +21,10 @@ module Legion
         log.info("MCP Client: #{servers.length} servers registered")
       end
 
-      def shutdown
+      def shutdown(**)
         log.debug('[mcp][client] action=shutdown')
-        Pool.reset!
-        ServerRegistry.reset!
+        Legion::MCP::Client::ServerRegistry.reset!
+        Legion::MCP::Client::Pool.reset!
       end
 
       def register(name, **config)
@@ -32,10 +32,11 @@ module Legion
         ServerRegistry.register(name, **config)
       end
 
-      def deregister(name)
+      def deregister(name, **)
         log.debug("[mcp][client] action=deregister server=#{name}")
-        Pool.reset!
-        ServerRegistry.deregister(name)
+        removed = Legion::MCP::Client::ServerRegistry.deregister(name)
+        Legion::MCP::Client::Pool.reset!
+        removed
       end
     end
   end

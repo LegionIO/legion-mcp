@@ -82,7 +82,7 @@ module Legion
           EmbeddingIndex.reset! if defined?(EmbeddingIndex) && EmbeddingIndex.respond_to?(:reset!)
         end
 
-        def build(identity: nil)
+        def build(identity: nil, warm_embeddings: true, **)
           identity = identity&.dup&.freeze
           context = {
             identity:        identity,
@@ -103,6 +103,7 @@ module Legion
           )
 
           configure_server(server, context: context)
+          populate_embedding_index if warm_embeddings
 
           mcp_log :info, 'server.build.complete',
                   identity: Utils.summarize_identity(identity),
@@ -111,12 +112,14 @@ module Legion
           server
         end
 
-        def populate_embedding_index(embedder: EmbeddingIndex.default_embedder)
+        def populate_embedding_index(embedder: Legion::MCP::EmbeddingIndex.default_embedder, **)
           return unless embedder
 
-          tool_data = ContextCompiler.tool_index.values
-          EmbeddingIndex.build_from_tool_data(tool_data, embedder: embedder)
-          mcp_log :info, 'server.embedding_index.populated', tool_count: tool_data.size
+          # A registry reset can race with a previous reader filling the keyword cache.
+          index = Legion::MCP::EmbeddingIndex.build_from_tool_data(embedder: embedder) do
+            Legion::MCP::ContextCompiler.build_tool_index.values
+          end
+          mcp_log :info, 'server.embedding_index.populated', tool_count: index.size
         end
 
         def wire_observer(data)
@@ -200,7 +203,6 @@ module Legion
 
           Patterns::Store.hydrate_from_l2 if defined?(Patterns::Store)
           ColdStart.load_community_patterns if defined?(ColdStart)
-          populate_embedding_index
 
           Resources::RunnerCatalog.register(server)
           Resources::ExtensionInfo.register_read_handler(server)

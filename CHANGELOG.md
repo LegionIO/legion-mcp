@@ -1,5 +1,13 @@
 # legion-mcp Changelog
 
+## [0.9.7] - 2026-12-22
+
+### Fixed
+- Publish the shared MCP server before warming embeddings so other callers can use the configured SDK server during warmup.
+- Build tool vectors outside the publication lock. Readers use the same snapshot for the index and its embedder. Discard stale builds after reset.
+- Connect through the MCP SDK before listing tools. Keep remote I/O outside pool and connection locks, and let concurrent readers use the last complete tool list.
+- Withdraw a server before disconnecting its client. A disconnect closes the session even while its first catalog is being verified.
+
 ## [0.9.6] - 2026-12-21
 
 ### Fixed

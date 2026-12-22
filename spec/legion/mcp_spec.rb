@@ -32,6 +32,82 @@ RSpec.describe Legion::MCP do
       second&.join(3)
     end
 
+    it 'publishes the ready SDK server before warming embeddings' do
+      entered = Queue.new
+      release = Queue.new
+      first_document = true
+      embedder = lambda do |_text|
+        if first_document
+          first_document = false
+          entered << described_class.server
+          release.pop(timeout: 3)
+        end
+        [1.0, 0.0]
+      end
+      allow(Legion::MCP::EmbeddingIndex).to receive(:default_embedder).and_return(embedder)
+      allow(Legion::MCP::Server).to receive(:build).and_call_original
+
+      first = Thread.new { described_class.server }
+      ready = entered.pop(timeout: 2)
+      expect(ready).to be_a(::MCP::Server)
+      second = Thread.new { described_class.server }
+      expect(second.join(1)).to equal(second)
+      expect(second.value).to equal(ready)
+      expect(first).to be_alive
+      release << true
+      expect(first.join(3)).to equal(first)
+      expect(first.value).to equal(ready)
+      expect(Legion::MCP::Server).to have_received(:build).once
+      expect(Legion::MCP::EmbeddingIndex).to be_populated
+    ensure
+      release << true
+      first&.join(3)
+      second&.join(3)
+      Legion::MCP::EmbeddingIndex.reset!
+    end
+
+    it 'keeps reset independent of an in-flight SDK build and discards its stale publication' do
+      entered = Queue.new
+      release = Queue.new
+      stale = Object.new
+      fresh = Object.new
+      allow(Legion::MCP::Server).to receive(:build) do
+        entered << true
+        release.pop(timeout: 3)
+        stale
+      end
+      allow(Legion::MCP::Server).to receive(:populate_embedding_index)
+
+      first = Thread.new { described_class.server }
+      expect(entered.pop(timeout: 2)).to be(true)
+      reset = Thread.new { described_class.reset! }
+      expect(reset.join(1)).to equal(reset)
+      release << true
+      expect(first.join(2)).to equal(first)
+      expect(first.value).to equal(stale)
+      expect(Legion::MCP::Server).not_to have_received(:populate_embedding_index)
+      allow(Legion::MCP::Server).to receive(:build).and_return(fresh)
+      expect(described_class.server).to equal(fresh)
+    ensure
+      release << true
+      first&.join(3)
+      reset&.join(3)
+    end
+
+    it 'rejects recursion before publication and allows a subsequent build' do
+      allow(Legion::MCP::Server).to receive(:build) { described_class.server }
+      expect { described_class.server }.to raise_error(ThreadError, /Recursive MCP server/)
+      allow(Legion::MCP::Server).to receive(:build).and_call_original
+      expect(described_class.server).to be_a(::MCP::Server)
+    end
+
+    it 'allows another construction after a builder raises' do
+      allow(Legion::MCP::Server).to receive(:build).and_raise(IOError, 'SDK failed')
+      expect { described_class.server }.to raise_error(IOError, 'SDK failed')
+      allow(Legion::MCP::Server).to receive(:build).and_call_original
+      expect(described_class.server).to be_a(::MCP::Server)
+    end
+
     it 'returns a memoized MCP::Server' do
       s1 = described_class.server
       s2 = described_class.server
