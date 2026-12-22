@@ -4,7 +4,7 @@
 
 This gem is a **core Legion library**, not a LEX extension. It does not provide a general-purpose LLM host, an HTTP deployment platform, or a complete authentication/authorization deployment by itself.
 
-- **Source version:** 0.9.3
+- **Source version:** 0.9.6
 - **Ruby:** >= 3.4
 - **License:** Apache-2.0
 - **Source:** [LegionIO/legion-mcp](https://github.com/LegionIO/legion-mcp)
@@ -14,7 +14,7 @@ This gem is a **core Legion library**, not a LEX extension. It does not provide 
 Add the gem to the application bundle:
 
 ```ruby
-gem 'legion-mcp', '~> 0.9', '>= 0.9.3'
+gem 'legion-mcp', '~> 0.9', '>= 0.9.6'
 ```
 
 Then install:
@@ -116,6 +116,21 @@ To request complete definitions for selected tools, call `legion.tools` with `to
 ```
 
 Schema resolution is evaluated against the identity-scoped, governed tool registry. A tool that is not registered or not permitted for that identity is not returned.
+
+### Tool embedding reuse
+
+Concurrent calls to `Legion::MCP.server` share one server build. When Legion LLM
+is running, MCP embeds the first tool to identify the active model, embedding
+space and vector width. It looks up the catalog in the optional host cache
+by content hash and model, then embeds only the remaining misses. A fully
+cached catalog needs one routed request, which the router may serve from
+its own cache. `Legion::MCP.server_for` still builds a server per identity.
+
+A new model revision or embedding space invalidates the old vectors. A
+changed description or parameter list invalidates the corresponding tool.
+A provider without space information and standalone vector-only callables
+use the current in-memory index without sharing persistent entries. Keyword
+matching remains available when semantic embeddings are unavailable.
 
 ## Configuration and settings registration
 

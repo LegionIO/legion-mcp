@@ -1,5 +1,11 @@
 # legion-mcp Changelog
 
+## [0.9.6] - 2026-12-21
+
+### Fixed
+- Pass content hashes, the routed embedding model and structured tool entries to the host embedding cache. Scope the hashes to the actual embedding space, rebuild misses and exclude incompatible vectors.
+- Serialize construction of the shared MCP server during concurrent startup. Identity-specific servers retain their own request context.
+
 ## [0.9.4] - 2026-12-19
 
 ### Fixed

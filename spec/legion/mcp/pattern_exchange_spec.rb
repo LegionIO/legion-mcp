@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'tmpdir'
 require 'legion/mcp/patterns/store'
 require 'legion/mcp/patterns/exchange'
 
@@ -64,19 +65,18 @@ RSpec.describe Legion::MCP::Patterns::Exchange do
   end
 
   describe '.export_to_file / .import_from_file' do
-    let(:path) { '/tmp/test_tbi_patterns.json' }
-
-    after { File.delete(path) if File.exist?(path) }
-
     it 'round-trips through JSON file' do
-      Legion::MCP::Patterns::Store.store(valid_pattern)
+      Dir.mktmpdir('mcp-patterns-') do |dir|
+        path = File.join(dir, 'patterns.json')
+        Legion::MCP::Patterns::Store.store(valid_pattern)
 
-      described_class.export_to_file(path)
-      Legion::MCP::Patterns::Store.reset!
-      result = described_class.import_from_file(path, trust_level: :org)
+        described_class.export_to_file(path)
+        Legion::MCP::Patterns::Store.reset!
+        result = described_class.import_from_file(path, trust_level: :org)
 
-      expect(result[:imported]).to eq(1)
-      expect(Legion::MCP::Patterns::Store.size).to eq(1)
+        expect(result[:imported]).to eq(1)
+        expect(Legion::MCP::Patterns::Store.size).to eq(1)
+      end
     end
   end
 end
