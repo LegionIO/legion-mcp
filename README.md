@@ -249,6 +249,20 @@ The gem provides tool-level filtering and optional audit events. Deployment-leve
 
 Revocation and regrant apply to tools already registered on a retained server. Rebuild the server when its available tool set changes. Direct Ruby APIs such as `TierRouter.route` execute outside the SDK `tools/call` wrapper and are not an authorization boundary for untrusted requests.
 
+### Tools for one job
+
+After the host has registered its tools, use `Legion::MCP::Server.for_tools` to give an in-process job a fixed set of tools. Supply the verified identity and the exact tool names permitted for this operation.
+
+```ruby
+session = Legion::MCP::Server.for_tools(
+  identity: verified_identity,
+  names: permitted_names,
+  conversation_id: job.id.to_s
+) { job.current? }
+```
+
+The optional block lets the host expire access when the job ends or the owner changes. The SDK checks it when listing tools and before and after a call. A late result is withheld. A new tool registration requires a fresh session. Session creation reuses the catalog without changing the shared server or rebuilding embeddings.
+
 ## Federation with remote MCP servers
 
 The client supports configured `stdio`, `http`, and `streamable_http` server entries. This example documents the expected configuration shape only; it does not claim that the named remote endpoint exists or that connectivity has been verified:

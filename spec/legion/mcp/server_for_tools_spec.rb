@@ -15,9 +15,11 @@ RSpec.describe Legion::MCP::Server, '.for_tools' do
 
   around do |example|
     prior = Legion::MCP::TracingContext.current
-    example.run
-  ensure
-    Legion::MCP::TracingContext.set(**prior)
+    begin
+      example.run
+    ensure
+      Legion::MCP::TracingContext.set(**prior)
+    end
   end
 
   before do
@@ -140,6 +142,31 @@ RSpec.describe Legion::MCP::Server, '.for_tools' do
     expect(invoke(name: 'research.later').dig(:error, :code)).to eq(-32_602)
     expect(calls).to be_empty
     expect(described_class.for_tools(identity: identity, names: names).tools.keys).to match_array(names)
+  end
+
+  context 'with a live job' do
+    let(:job) { { active: true } }
+    let(:server) { described_class.for_tools(identity: identity, names: names) { job[:active] } }
+
+    it 'stops advertising and invoking tools as soon as a job expires' do
+      expect(listed.size).to eq(1)
+      job[:active] = false
+      expect(listed).to be_empty
+      expect(invoke.dig(:result, :isError)).to be(true)
+      expect(calls).to be_empty
+    end
+
+    it 'withholds results if the owner changes during a call' do
+      allow(reader).to receive(:call).and_wrap_original do |method, **fields|
+        job[:active] = false
+        method.call(**fields)
+      end
+
+      reply = invoke(arguments: { query: 'late evidence' })
+      expect(calls.size).to eq(1)
+      expect(reply.dig(:result, :isError)).to be(true)
+      expect(reply.to_s).not_to include('late evidence')
+    end
   end
 
   it 'does not grant tools that were denied at creation after a later policy expansion' do

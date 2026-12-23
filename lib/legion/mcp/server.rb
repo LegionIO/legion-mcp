@@ -115,7 +115,7 @@ module Legion
         # The host supplies an authenticated principal and exact protocol names.
         # A background job must not rediscover tools, warm embeddings or change the
         # identity used by the shared server. A new grant requires a new session.
-        def for_tools(identity:, names:, conversation_id: nil, trace_id: nil, **)
+        def for_tools(identity:, names:, conversation_id: nil, trace_id: nil, **, &current)
           raise ArgumentError, 'A scoped tool session requires a bound user or worker' unless bound_identity?(identity: identity)
 
           unless names.is_a?(Array) && names.all? { |name| name.is_a?(String) && !name.strip.empty? }
@@ -129,7 +129,8 @@ module Legion
                                           }, copy: true)
           selected = tool_registry.select { |tool| names.include?(tool.tool_name) }
           allowed = Legion::MCP::ToolGovernance.filter_tools(selected, context[:identity])
-          scope = allowed.to_h { |tool| [tool.tool_name, tool] }.freeze
+          granted = allowed.to_h { |tool| [tool.tool_name, tool] }.freeze
+          scope = -> { current && !current.call ? {} : granted }
           server = ::MCP::Server.new(name: 'legion', version: Legion::MCP::VERSION, tools: allowed, server_context: context)
           install_deferred_tools_list_handler(server, identity: context[:identity], scope: scope)
           install_tracing_tool_call_handler(server, context: context, scope: scope)
@@ -312,7 +313,7 @@ module Legion
 
           handlers[::MCP::Methods::TOOLS_LIST] = lambda { |_request|
             available = if scope
-                          Legion::MCP::ToolGovernance.filter_tools(scope.values & tool_registry, identity)
+                          Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
                         else
                           build_filtered_tool_list(identity: identity)
                         end
@@ -328,9 +329,19 @@ module Legion
         end
 
         def permitted_tool?(scope:, name:, tool:, context:, **)
-          return false if scope && (!scope[name].equal?(tool) || !tool_registry.include?(tool))
+          return false if scope && (!scope.call[name].equal?(tool) || !tool_registry.include?(tool))
 
           Legion::MCP::ToolGovernance.filter_tools([tool], context[:identity]).any?
+        end
+
+        def start_tool_trace(context:, request:, **)
+          trace = {
+            request_id:   Legion::MCP::TracingContext.generate_request_id(request&.dig(:_meta, :progressToken)),
+            exchange_id:  Legion::MCP::TracingContext.generate_exchange_id,
+            tool_call_id: Legion::MCP::TracingContext.generate_tool_call_id
+          }
+          Legion::MCP::TracingContext.set(conversation_id: context[:conversation_id], trace_id: context[:trace_id], **trace)
+          trace
         end
 
         def build_tracing_module(context:, scope: nil, **)
@@ -338,21 +349,21 @@ module Legion
           Module.new do
             define_method(:call_tool) do |request, **options|
               previous = Legion::MCP::TracingContext.current if scope
-              trace = {
-                request_id:   Legion::MCP::TracingContext.generate_request_id(request&.dig(:_meta, :progressToken)),
-                exchange_id:  Legion::MCP::TracingContext.generate_exchange_id,
-                tool_call_id: Legion::MCP::TracingContext.generate_tool_call_id
-              }
-              Legion::MCP::TracingContext.set(conversation_id: context[:conversation_id], trace_id: context[:trace_id], **trace)
+              trace = server_mod.send(:start_tool_trace, context: context, request: request)
 
               start_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
               tool = tools[request&.dig(:name)]
-              result = if tool && !server_mod.send(:permitted_tool?, scope: scope, name: request[:name], tool: tool, context: context)
-                         add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
-                         error_tool_response("Permission denied for tool: #{request[:name]}")
-                       else
-                         super(server_mod.send(:normalize_tool_request, request: request, tool: tool), **options)
-                       end
+              permitted = -> { server_mod.send(:permitted_tool?, scope: scope, name: request[:name], tool: tool, context: context) }
+              allowed = !tool || permitted.call
+              if allowed
+                result = super(server_mod.send(:normalize_tool_request, request: request, tool: tool), **options)
+                # An operation can lose its owner or permission while waiting on a tool.
+                allowed = permitted.call if scope && tool
+              end
+              unless allowed
+                add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
+                result = error_tool_response("Permission denied for tool: #{request[:name]}")
+              end
               elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - start_time) * 1000).round(1)
 
               server_mod.send(:emit_server_audit, context: context, params: request, result: result, duration_ms: elapsed, **trace)

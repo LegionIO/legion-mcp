@@ -5,6 +5,7 @@
 ### Added
 - Use `Legion::MCP::Server.for_tools(identity:, names:)` for an in-process job with a trusted identity and an explicit list of registered tools. Each session rechecks tool registration and role and risk policy before listing and invocation. Newly registered tools require a fresh session.
 - Keep the calling job’s trace and identity separate from the shared server. Creating a scoped session leaves global discovery, embeddings and the registry untouched.
+- Accept a block on `for_tools` to check that a job is still current. An expired job cannot list or run tools, or receive a result that arrived after its owner changed.
 
 ## [0.9.7] - 2026-12-22
 
