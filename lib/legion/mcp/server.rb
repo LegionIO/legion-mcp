@@ -112,6 +112,30 @@ module Legion
           server
         end
 
+        # The host supplies an authenticated principal and exact protocol names.
+        # A background job must not rediscover tools, warm embeddings or change the
+        # identity used by the shared server. A new grant requires a new session.
+        def for_tools(identity:, names:, conversation_id: nil, trace_id: nil, **)
+          raise ArgumentError, 'A scoped tool session requires a bound user or worker' unless bound_identity?(identity: identity)
+
+          unless names.is_a?(Array) && names.all? { |name| name.is_a?(String) && !name.strip.empty? }
+            raise ArgumentError, 'Tool names must be an array of nonempty strings'
+          end
+
+          context = Ractor.make_shareable({
+                                            identity:        identity,
+                                            conversation_id: conversation_id || Legion::MCP::TracingContext.generate_conversation_id,
+                                            trace_id:        trace_id || Legion::MCP::TracingContext.generate_trace_id
+                                          }, copy: true)
+          selected = tool_registry.select { |tool| names.include?(tool.tool_name) }
+          allowed = Legion::MCP::ToolGovernance.filter_tools(selected, context[:identity])
+          scope = allowed.to_h { |tool| [tool.tool_name, tool] }.freeze
+          server = ::MCP::Server.new(name: 'legion', version: Legion::MCP::VERSION, tools: allowed, server_context: context)
+          install_deferred_tools_list_handler(server, identity: context[:identity], scope: scope)
+          install_tracing_tool_call_handler(server, context: context, scope: scope)
+          server
+        end
+
         def populate_embedding_index(embedder: Legion::MCP::EmbeddingIndex.default_embedder, **)
           return unless embedder
 
@@ -175,6 +199,14 @@ module Legion
         end
 
         private
+
+        def bound_identity?(identity:, **)
+          return false unless identity.is_a?(Hash) && identity.keys.all?(Symbol)
+
+          identity.values_at(:user_id, :worker_id).any? do |id|
+            (id.is_a?(String) && !id.strip.empty?) || (id.is_a?(Integer) && id.positive?)
+          end
+        end
 
         def prepare_build(context:)
           run_function_discovery
@@ -274,41 +306,48 @@ module Legion
           Legion::LLM::OverrideConfidence.hydrate_from_apollo if Legion::LLM::OverrideConfidence.respond_to?(:hydrate_from_apollo)
         end
 
-        def install_deferred_tools_list_handler(server, identity:)
+        def install_deferred_tools_list_handler(server, identity:, scope: nil, **)
           handlers = server.instance_variable_get(:@handlers)
           return unless handlers
 
           handlers[::MCP::Methods::TOOLS_LIST] = lambda { |_request|
-            tool_list = DeferredRegistry.build_tools_list(build_filtered_tool_list(identity: identity))
+            available = if scope
+                          Legion::MCP::ToolGovernance.filter_tools(scope.values & tool_registry, identity)
+                        else
+                          build_filtered_tool_list(identity: identity)
+                        end
+            tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available)
             mcp_log :info, 'server.tools.list', total: tool_list.size
             { tools: tool_list }
           }
         end
 
-        def install_tracing_tool_call_handler(server, context:)
-          tracing_mod = build_tracing_module(context: context)
+        def install_tracing_tool_call_handler(server, context:, scope: nil, **)
+          tracing_mod = build_tracing_module(context: context, scope: scope)
           server.singleton_class.prepend(tracing_mod)
         end
 
-        def build_tracing_module(context:)
+        def permitted_tool?(scope:, name:, tool:, context:, **)
+          return false if scope && (!scope[name].equal?(tool) || !tool_registry.include?(tool))
+
+          Legion::MCP::ToolGovernance.filter_tools([tool], context[:identity]).any?
+        end
+
+        def build_tracing_module(context:, scope: nil, **)
           server_mod = self
           Module.new do
             define_method(:call_tool) do |request, **options|
-              request_id   = TracingContext.generate_request_id(request&.dig(:_meta, :progressToken))
-              exchange_id  = TracingContext.generate_exchange_id
-              tool_call_id = TracingContext.generate_tool_call_id
-
-              TracingContext.set(
-                conversation_id: context[:conversation_id],
-                request_id:      request_id,
-                exchange_id:     exchange_id,
-                tool_call_id:    tool_call_id,
-                trace_id:        context[:trace_id]
-              )
+              previous = Legion::MCP::TracingContext.current if scope
+              trace = {
+                request_id:   Legion::MCP::TracingContext.generate_request_id(request&.dig(:_meta, :progressToken)),
+                exchange_id:  Legion::MCP::TracingContext.generate_exchange_id,
+                tool_call_id: Legion::MCP::TracingContext.generate_tool_call_id
+              }
+              Legion::MCP::TracingContext.set(conversation_id: context[:conversation_id], trace_id: context[:trace_id], **trace)
 
               start_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
               tool = tools[request&.dig(:name)]
-              result = if tool && ToolGovernance.filter_tools([tool], context[:identity]).empty?
+              result = if tool && !server_mod.send(:permitted_tool?, scope: scope, name: request[:name], tool: tool, context: context)
                          add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
                          error_tool_response("Permission denied for tool: #{request[:name]}")
                        else
@@ -316,13 +355,11 @@ module Legion
                        end
               elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - start_time) * 1000).round(1)
 
-              server_mod.send(:emit_server_audit,
-                              context: context, params: request, result: result, request_id: request_id,
-                              exchange_id: exchange_id, tool_call_id: tool_call_id, duration_ms: elapsed)
+              server_mod.send(:emit_server_audit, context: context, params: request, result: result, duration_ms: elapsed, **trace)
 
               result
             ensure
-              TracingContext.clear
+              previous ? Legion::MCP::TracingContext.set(**previous) : Legion::MCP::TracingContext.clear
             end
           end
         end
