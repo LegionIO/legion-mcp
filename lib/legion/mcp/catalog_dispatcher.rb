@@ -96,10 +96,12 @@ module Legion
       def generate_tools_from_catalog
         return [] unless Legion::Settings::Extensions.respond_to?(:tools)
 
-        Legion::Settings::Extensions.tools.filter_map do |tool_entry|
-          ToolAdapter.from_registry_entry(tool_entry) if defined?(ToolAdapter) && ToolAdapter.respond_to?(:from_registry_entry)
+        entries = Legion::Settings::Extensions.tools
+        names = Legion::MCP::ToolNames.assign(entries: entries)
+        entries.filter_map do |entry|
+          Legion::MCP::ToolAdapter.registry_tool(entry: entry, name: names.fetch(entry.fetch(:name).to_s))
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'legion.mcp.catalog_dispatcher.generate_tools_from_catalog')
+          handle_exception(e, level: :warn, operation: 'legion.mcp.catalog_dispatcher.generate_tools_from_catalog')
           nil
         end
       end

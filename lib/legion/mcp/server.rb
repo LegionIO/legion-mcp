@@ -278,12 +278,13 @@ module Legion
         def load_tools_from_settings_extensions
           entries = Legion::Settings::Extensions.tools
           log.debug("[mcp][server] action=load_tools_from_settings_extensions entries=#{entries.size}")
+          names = Legion::MCP::ToolNames.assign(entries: entries)
           loaded = 0
           entries.each do |tool_entry|
-            sanitized_name = ToolAdapter.sanitize_tool_name(tool_entry[:name])
+            sanitized_name = names.fetch(tool_entry.fetch(:name).to_s)
             next if @tool_registry.any? { |tc| tc.tool_name == sanitized_name }
 
-            adapter = ToolAdapter.from_registry_entry(tool_entry)
+            adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: sanitized_name)
             if adapter
               @tool_registry << adapter
               loaded += 1
@@ -315,7 +316,9 @@ module Legion
             available = if scope
                           Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
                         else
-                          build_filtered_tool_list(identity: identity)
+                          build_filtered_tool_list(identity: identity).select do |tool|
+                            current_registration?(original: server.tools[tool.tool_name], active: tool)
+                          end
                         end
             tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available)
             mcp_log :info, 'server.tools.list', total: tool_list.size
@@ -328,7 +331,21 @@ module Legion
           server.singleton_class.prepend(tracing_mod)
         end
 
+        # A retained SDK server may still own the old adapter after a rebuild.
+        # Reusing its alias does not transfer the original registration.
+        def current_registration?(original:, active:, **)
+          return true if original.equal?(active)
+          return false unless original.respond_to?(:legion_tool_entry) && active.respond_to?(:legion_tool_entry)
+
+          original.legion_tool_entry == active.legion_tool_entry
+        end
+
         def permitted_tool?(scope:, name:, tool:, context:, **)
+          # Only registry adapters need a second registration check here.
+          if tool.respond_to?(:legion_tool_entry)
+            active = tool_registry.find { |candidate| candidate.tool_name == name }
+            return false unless current_registration?(original: tool, active: active)
+          end
           return false if scope && (!scope.call[name].equal?(tool) || !tool_registry.include?(tool))
 
           Legion::MCP::ToolGovernance.filter_tools([tool], context[:identity]).any?

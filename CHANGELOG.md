@@ -1,5 +1,12 @@
 # legion-mcp Changelog
 
+## [0.9.9] - 2026-12-24
+
+### Fixed
+- Keep distinct MCP tool names when registrations share a long prefix. Existing short names take priority. Use the names returned by `tools/list` for scoped grants and review explicit role and risk mappings for shortened tools.
+- Retained servers check that an alias still belongs to its original registration after a catalog refresh.
+- Preserve restrictive risk tiers on formerly truncated names until an exact replacement mapping is configured. Keep role grants scoped to the advertised name.
+
 ## [0.9.8] - 2026-12-23
 
 ### Added

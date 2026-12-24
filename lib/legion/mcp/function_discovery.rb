@@ -200,13 +200,15 @@ module Legion
       def register_from_settings_extensions
         entries = Legion::Settings::Extensions.tools
         log.debug("[mcp][discovery] action=register_from_settings_extensions entries=#{entries.size}")
+        names = Legion::MCP::ToolNames.assign(entries: entries)
         entries.each do |tool_entry|
-          next if Server.tool_registry.any? { |tc| tc.tool_name == tool_entry[:name] }
+          name = names.fetch(tool_entry.fetch(:name).to_s)
+          next if Legion::MCP::Server.tool_registry.any? { |tc| tc.tool_name == name }
 
-          adapter = ToolAdapter.from_registry_entry(tool_entry)
-          Server.register_tool(adapter) if adapter
+          adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: name)
+          Legion::MCP::Server.register_tool(adapter) if adapter
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'legion.mcp.function_discovery.register_from_settings_extensions')
+          handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.register_from_settings_extensions')
         end
       end
     end

@@ -81,6 +81,22 @@ legionio serve mcp http --host 127.0.0.1 --port 9393
 
 Remote tools are separate registry entries created by the federation client with `dispatch_type: :mcp_remote`. They are not part of the ten-tool built-in registry.
 
+### Registry names and upgrades
+
+Use the name returned by `tools/list` for the caller's session. When registry
+names share a 64-character prefix, the server now keeps each tool distinct.
+Valid short names take priority. A longer or conflicting name receives a
+stable suffix derived from its full registration. The remote server still
+receives the original name.
+
+Before upgrading, compare explicit role lists, risk mappings, deferred
+loading overrides and job grants with the tool names in the new catalog.
+An old truncated name can correspond to several tools. Confirm its intended
+owner before updating a grant. A changed registration requires a fresh
+session. Listing or renaming a tool never registers an additional runner.
+For names that change, a stricter legacy risk tier still applies until you
+set an explicit tier for the new name. A lower legacy tier grants no extra access.
+
 Every MCP tool descriptor has an `inputSchema`. Deferred descriptors may omit optional metadata, but they do not omit the schema or required arguments.
 
 When a tool declares an integer argument, Legion accepts a quoted decimal integer such as `"2"` and passes `2` to the handler. The same rule applies to declared object properties and array items. Numeric identifiers stay strings when the schema permits strings. The MCP SDK still enforces required fields, ranges, enums and other constraints.
