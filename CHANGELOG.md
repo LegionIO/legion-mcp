@@ -7,6 +7,9 @@
 - Keep the calling job’s trace and identity separate from the shared server. Creating a scoped session leaves global discovery, embeddings and the registry untouched.
 - Accept a block on `for_tools` to check that a job is still current. An expired job cannot list or run tools, or receive a result that arrived after its owner changed.
 
+### Fixed
+- Preserve ISO 8601 event timestamps in MCP tool, client and governance audit messages. Transport supplies an integer AMQP publication timestamp so Bunny can encode each delivery.
+
 ## [0.9.7] - 2026-12-22
 
 ### Fixed

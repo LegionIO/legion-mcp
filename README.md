@@ -247,6 +247,10 @@ server = Legion::MCP.server_for(
 
 The gem provides tool-level filtering and optional audit events. Deployment-level TLS, proxy policy, token delivery, network isolation, and the trustworthiness of an externally supplied identity remain application responsibilities.
 
+The `mcp.audit` exchange publishes tool, client and governance events with an
+ISO 8601 `timestamp` in the JSON body. The AMQP `timestamp` property records
+publication time in integer Unix seconds.
+
 Revocation and regrant apply to tools already registered on a retained server. Rebuild the server when its available tool set changes. Direct Ruby APIs such as `TierRouter.route` execute outside the SDK `tools/call` wrapper and are not an authorization boundary for untrusted requests.
 
 ### Tools for one job
