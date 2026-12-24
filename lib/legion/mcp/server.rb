@@ -45,7 +45,13 @@ module Legion
       @tool_registry_lock = Mutex.new
 
       class << self # rubocop:disable Metrics/ClassLength
-        attr_reader :tool_registry, :current_identity, :conversation_id, :trace_id
+        attr_reader :current_identity, :conversation_id, :trace_id
+
+        # A host reload can retire the Settings entry between SDK builds.
+        # Listing and permission checks must see the withdrawal immediately.
+        def tool_registry
+          @tool_registry.reject { |tool| retired_host_tool?(tool: tool) }.freeze
+        end
 
         def rebuild_tool_registry
           log.debug("[mcp][server] action=rebuild_tool_registry mcp_specific=#{MCP_SPECIFIC_TOOLS.size}")
@@ -59,21 +65,26 @@ module Legion
 
         def register_tool(tool_class)
           @tool_registry_lock.synchronize do
-            return if tool_registry.any? { |tc| tc.tool_name == tool_class.tool_name }
+            index = @tool_registry.index { |tc| tc.tool_name == tool_class.tool_name }
+            return if index && !retired_host_tool?(tool: @tool_registry[index])
 
-            tool_registry << tool_class
+            if index
+              @tool_registry[index] = tool_class
+            else
+              @tool_registry << tool_class
+            end
             reset_caches!
             mcp_log :info, 'server.tool.registered',
-                    tool_name: tool_class.tool_name, registry_size: tool_registry.size
+                    tool_name: tool_class.tool_name, registry_size: @tool_registry.size
           end
         end
 
         def unregister_tool(tool_name)
           @tool_registry_lock.synchronize do
-            tool_registry.reject! { |tc| tc.tool_name == tool_name }
+            @tool_registry.reject! { |tc| tc.tool_name == tool_name }
             reset_caches!
             mcp_log :info, 'server.tool.unregistered',
-                    tool_name: tool_name, registry_size: tool_registry.size
+                    tool_name: tool_name, registry_size: @tool_registry.size
           end
         end
 
@@ -132,8 +143,8 @@ module Legion
           granted = allowed.to_h { |tool| [tool.tool_name, tool] }.freeze
           scope = -> { current && !current.call ? {} : granted }
           server = ::MCP::Server.new(name: 'legion', version: Legion::MCP::VERSION, tools: allowed, server_context: context)
-          install_deferred_tools_list_handler(server, identity: context[:identity], scope: scope)
-          install_tracing_tool_call_handler(server, context: context, scope: scope)
+          discovery = install_deferred_tools_list_handler(server, identity: context[:identity], scope: scope)
+          install_tracing_tool_call_handler(server, context: context, scope: scope, discovery: discovery)
           server
         end
 
@@ -185,15 +196,12 @@ module Legion
         end
 
         def build_filtered_tool_list(keywords: [], identity: @current_identity)
-          governed = ToolGovernance.filter_tools(tool_registry, identity)
-          tool_names = governed.map { |tc| tc.respond_to?(:tool_name) ? tc.tool_name : tc.name }
-          ranked     = UsageFilter.ranked_tools(tool_names, keywords: keywords)
-          result = ranked.filter_map do |name|
-            governed.find do |tc|
-              (tc.respond_to?(:tool_name) ? tc.tool_name : tc.name) == name
-            end
-          end
-          log.debug("[mcp][server] action=build_filtered_tool_list tools_before=#{tool_registry.size} " \
+          registry = tool_registry
+          governed = Legion::MCP::ToolGovernance.filter_tools(registry, identity)
+          by_name = governed.to_h { |tool| [tool.respond_to?(:tool_name) ? tool.tool_name : tool.name, tool] }
+          ranked = Legion::MCP::UsageFilter.ranked_tools(by_name.keys, keywords: keywords)
+          result = ranked.filter_map { |name| by_name[name] }
+          log.debug("[mcp][server] action=build_filtered_tool_list tools_before=#{registry.size} " \
                     "governed=#{governed.size} tools_after=#{result.size} " \
                     "identity=#{Utils.summarize_identity(identity)} keywords=#{keywords.size}")
           result
@@ -230,8 +238,8 @@ module Legion
             end
           end
 
-          install_deferred_tools_list_handler(server, identity: context[:identity])
-          install_tracing_tool_call_handler(server, context: context)
+          discovery = install_deferred_tools_list_handler(server, identity: context[:identity])
+          install_tracing_tool_call_handler(server, context: context, discovery: discovery)
           register_mcp_tools_in_settings_extensions
 
           Patterns::Store.hydrate_from_l2 if defined?(Patterns::Store)
@@ -307,26 +315,48 @@ module Legion
         end
 
         def install_deferred_tools_list_handler(server, identity:, scope: nil, **)
+          original = server.tools
+          available = lambda do
+            if scope
+              Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
+            else
+              build_filtered_tool_list(identity: identity).select do |tool|
+                current_registration?(original: original[tool.tool_name], active: tool)
+              end
+            end
+          end
+          builtin = Legion::MCP::Tools::DiscoverTools
+          if original[builtin.tool_name].equal?(builtin)
+            discovery = builtin.for_session(&available)
+            server.tools = original.merge(builtin.tool_name => discovery)
+          end
+
           handlers = server.instance_variable_get(:@handlers)
-          return unless handlers
+          return discovery unless handlers
 
           handlers[::MCP::Methods::TOOLS_LIST] = lambda { |_request|
-            available = if scope
-                          Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
-                        else
-                          build_filtered_tool_list(identity: identity).select do |tool|
-                            current_registration?(original: server.tools[tool.tool_name], active: tool)
-                          end
-                        end
-            tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available)
+            tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available.call)
             mcp_log :info, 'server.tools.list', total: tool_list.size
             { tools: tool_list }
           }
+          discovery
         end
 
-        def install_tracing_tool_call_handler(server, context:, scope: nil, **)
-          tracing_mod = build_tracing_module(context: context, scope: scope)
+        def install_tracing_tool_call_handler(server, context:, scope: nil, discovery: nil, **)
+          tracing_mod = build_tracing_module(context: context, scope: scope, discovery: discovery)
           server.singleton_class.prepend(tracing_mod)
+        end
+
+        # Only the host owns these registrations. A new literal name also
+        # takes precedence over a previously assigned protocol alias.
+        def retired_host_tool?(tool:, **)
+          return false unless tool.respond_to?(:legion_tool_entry)
+
+          entry = tool.legion_tool_entry
+          return false unless entry[:source] == :tools_discovery
+          return true unless Legion::Settings::Extensions.find_tool(entry[:name]) == entry
+
+          entry[:name] != tool.tool_name && Legion::Settings::Extensions.find_tool(tool.tool_name)&.fetch(:name) == tool.tool_name
         end
 
         # A retained SDK server may still own the old adapter after a rebuild.
@@ -341,7 +371,8 @@ module Legion
         def permitted_tool?(scope:, name:, tool:, context:, **)
           # Only registry adapters need a second registration check here.
           if tool.respond_to?(:legion_tool_entry)
-            active = tool_registry.find { |candidate| candidate.tool_name == name }
+            active = @tool_registry.find { |candidate| candidate.tool_name == name }
+            return false if retired_host_tool?(tool: tool)
             return false unless current_registration?(original: tool, active: active)
           end
           return false if scope && (!scope.call[name].equal?(tool) || !tool_registry.include?(tool))
@@ -359,7 +390,7 @@ module Legion
           trace
         end
 
-        def build_tracing_module(context:, scope: nil, **)
+        def build_tracing_module(context:, scope: nil, discovery: nil, **)
           server_mod = self
           Module.new do
             define_method(:call_tool) do |request, **options|
@@ -368,6 +399,8 @@ module Legion
 
               start_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
               tool = tools[request&.dig(:name)]
+              # Only this session's own discovery class represents the built-in grant.
+              tool = Legion::MCP::Tools::DiscoverTools if discovery && tool.equal?(discovery)
               permitted = -> { server_mod.send(:permitted_tool?, scope: scope, name: request[:name], tool: tool, context: context) }
               allowed = !tool || permitted.call
               if allowed

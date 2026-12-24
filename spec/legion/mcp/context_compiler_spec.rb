@@ -206,6 +206,24 @@ RSpec.describe Legion::MCP::ContextCompiler do
       end
     end
 
+    it 'counts only registered tools without losing empty categories' do
+      expect(catalog.find { |entry| entry[:category] == :mind_growth }).to include(tool_count: 0, tools: [])
+      expect(catalog.flat_map { |entry| entry[:tools] } - stub_tool_classes.map(&:tool_name)).to be_empty
+    end
+
+    it 'filters user-defined categories to the same available set as the built-ins' do
+      custom = Class.new(::MCP::Tool) do
+        tool_name 'fixture.summary'
+
+        def self.mcp_category = :custom
+      end
+      allow(Legion::MCP::Server).to receive(:tool_registry).and_return(stub_tool_classes + [custom])
+      scoped = described_class.compressed_catalog(tools: [stub_list_tasks])
+      expect(scoped.flat_map { |entry| entry[:tools] }).to eq(['legion.list_tasks'])
+      expect(scoped.map { |entry| entry[:category] }).not_to include(:custom)
+      expect(described_class.compressed_catalog(tools: [custom])).to include(hash_including(category: :custom, tools: ['fixture.summary']))
+    end
+
     it 'tasks entry includes legion.run_task' do
       tasks_entry = catalog.find { |c| c[:category] == :tasks }
       expect(tasks_entry[:tools]).to include('legion.run_task')

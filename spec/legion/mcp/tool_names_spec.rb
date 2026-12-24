@@ -23,7 +23,7 @@ RSpec.describe Legion::MCP::ToolNames do
   end
 
   around do |example|
-    original = server.tool_registry
+    original = server.instance_variable_get(:@tool_registry)
     server.instance_variable_set(:@tool_registry, Concurrent::Array.new)
     example.run
   ensure
@@ -33,6 +33,7 @@ RSpec.describe Legion::MCP::ToolNames do
 
   before do
     allow(Legion::Settings::Extensions).to receive(:tools) { entries }
+    allow(Legion::Settings::Extensions).to receive(:find_tool) { |name| entries.find { |row| row[:name] == name } }
     allow(Legion::Settings::Extensions).to receive(:filter_tools).with(deferred: false) { entries.reject { |entry| entry[:deferred] } }
   end
 
@@ -180,6 +181,108 @@ RSpec.describe Legion::MCP::ToolNames do
     loaded[:tool_risk_tiers][names.fetch(long.first).to_sym] = 'medium'
     approved = server.for_tools(identity: reader, names: names.values)
     expect(list(client: approved).map { |row| row[:description] }).to eq([long.first])
+  end
+
+  it 'shows a manual report in a compressed summary only for its active session grant' do
+    report = 'legion.mind_growth_status'
+    make_report = lambda do
+      Class.new(::MCP::Tool) do
+        tool_name report
+        description 'Manual report'
+        input_schema(properties: {})
+      end
+    end
+    server.register_tool(Legion::MCP::Tools::DiscoverTools)
+    server.register_tool(make_report.call)
+    session = -> { server.for_tools(identity: { user_id: 'fixture' }, names: ['legion.tools', report]) }
+    summary = lambda do |client|
+      response = invoke(client: client, name: 'legion.tools', arguments: {})
+      Legion::JSON.load(response.dig(:content, 0, :text)).find { |row| row[:category] == 'mind_growth' }
+    end
+    retained = session.call
+    expect(retained.server_context.keys).to match_array(%i[identity conversation_id trace_id])
+    expect(Ractor.shareable?(retained.server_context)).to be(true)
+    expect(summary.call(retained)).to include(tool_count: 1, tools: [report])
+    server.unregister_tool(report)
+    server.register_tool(make_report.call)
+    expect(summary.call(retained)).to include(tool_count: 0, tools: [])
+    expect(summary.call(session.call)).to include(tool_count: 1, tools: [report])
+  end
+
+  it 'uses the session catalog for categories, intent ranking and schema discovery without changing the shared index' do
+    discovery = Legion::MCP::Tools::DiscoverTools
+    server.register_tool(discovery)
+    reports = 7.times.map do |index|
+      name = "fixture.report_#{index}"
+      report = Class.new(::MCP::Tool) do
+        tool_name name
+        description(index.zero? ? 'invoice' : 'invoice payment totals')
+        input_schema(properties: {})
+
+        def self.mcp_category = :reports
+      end
+      server.register_tool(report)
+      name
+    end
+    one = server.for_tools(identity: { user_id: 'one' }, names: [discovery.tool_name, reports.first])
+    two = server.for_tools(identity: { user_id: 'two' }, names: [discovery.tool_name, reports.last])
+    shared = Legion::MCP::ContextCompiler.tool_index
+    [[one, reports.first], [two, reports.last], [one, reports.first]].each do |client, name|
+      lookup = lambda do |**arguments|
+        result = invoke(client: client, name: discovery.tool_name, arguments: arguments)
+        Legion::JSON.load(result.dig(:content, 0, :text))
+      end
+      expect(client.tools.fetch(discovery.tool_name).to_h).to eq(discovery.to_h)
+      expect(lookup.call(category: 'reports').fetch(:tools).map { |row| row[:name] }).to eq([name])
+      expect(lookup.call(intent: 'invoice payment totals').fetch(:matched_tools).map { |row| row[:name] }).to eq([name])
+      expect(lookup.call(tool_names: reports, schema: true).fetch(:schemas).map { |row| row[:name] }).to eq([name])
+    end
+    expect(Legion::MCP::ContextCompiler.tool_index).to equal(shared)
+  end
+
+  it 'honors a new literal registration without transferring a retained host grant' do
+    entries.replace([entries.first.merge(source: :tools_discovery)])
+    server.rebuild_tool_registry
+    retained = server.for_tools(identity: { user_id: 'sample' }, names: [literal])
+    expect(list(client: retained).map { |row| row[:name] }).to eq([literal])
+    entries << entries.first.merge(name: literal, source: :manual, tool_class: nil, dispatch_type: :mcp_remote)
+    expect(list(client: retained)).to be_empty
+    Legion::MCP::FunctionDiscovery.register_from_settings_extensions
+    expect(mapping(tools: server.tool_registry)).to eq(described_class.assign(entries: entries))
+    expect(list(client: retained)).to be_empty
+  end
+
+  it 'withdraws a host tool before refresh and keeps unrelated grants during rediscovery' do
+    entries.replace([entries.first.merge(name: 'fixture_report', source: :tools_discovery)])
+    allow(server).to receive(:register_mcp_tools_in_settings_extensions)
+    client = server.build(warm_embeddings: false)
+    manual = Class.new(::MCP::Tool) do
+      tool_name 'fixture_manual'
+      description 'Manual report'
+      input_schema(properties: {})
+    end
+    server.register_tool(manual)
+    identity = { user_id: 'fixture' }
+    names = %w[fixture_manual fixture_report]
+    scoped = server.for_tools(identity: identity, names: names)
+    expect(list(client: scoped).map { |row| row[:name] }).to match_array(names)
+    allow(Legion::MCP::ToolNames).to receive(:each_sdk_entry).and_call_original
+    Legion::MCP::FunctionDiscovery.register_from_settings_extensions
+    expect(Legion::MCP::ToolNames).to have_received(:each_sdk_entry).once
+    expect(list(client: scoped).map { |row| row[:name] }).to match_array(names)
+    compiler = Legion::MCP::ContextCompiler
+    expect(compiler.tool_index).to have_key('fixture_report')
+    expect(server.tool_registry).to be_frozen
+    original = entries.shift
+    expect(compiler.tool_index).not_to have_key('fixture_report')
+    expect(list(client: client).map { |row| row[:name] }).not_to include('fixture_report')
+    expect(list(client: scoped).map { |row| row[:name] }).to eq(['fixture_manual'])
+    expect(invoke(client: client, name: 'fixture_report', arguments: { p0: 'held' })[:isError]).to be(true)
+    entries << original.merge(registered_at: Time.now)
+    2.times { Legion::MCP::FunctionDiscovery.register_from_settings_extensions }
+    expect(list(client: scoped).map { |row| row[:name] }).to eq(['fixture_manual'])
+    current = server.for_tools(identity: identity, names: names)
+    expect(list(client: current).map { |row| row[:name] }).to match_array(names)
   end
 
   it 'preserves a retained server while the registration is unchanged and withholds a replacement' do

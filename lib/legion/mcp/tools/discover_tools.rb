@@ -33,17 +33,32 @@ module Legion
         class << self
           include Legion::Logging::Helper
 
+          # Preserve the public SDK descriptor. Only this server's class
+          # receives the same live selection used by its tools/list handler.
+          def for_session(**, &available)
+            Class.new(self) do
+              tool_name Legion::MCP::Tools::DiscoverTools.tool_name
+              description Legion::MCP::Tools::DiscoverTools.description
+              input_schema Legion::MCP::Tools::DiscoverTools.input_schema
+              @available = available
+            end
+          end
+
           def call(category: nil, intent: nil, tool_names: nil, schema: nil, server_context: nil)
             log.info('Starting legion.mcp.tools.discover_tools.call')
+            identity = server_context&.[](:identity)
+            tools = @available&.call
+            tools ||= Legion::MCP::ToolGovernance.filter_tools(Legion::MCP::Server.tool_registry, identity) if identity
+            selection = tools ? { tools: tools } : {}
             if tool_names && schema
-              resolve_schemas(tool_names, identity: server_context&.[](:identity))
+              resolve_schemas(tool_names, identity: identity, **selection)
             elsif category
-              lookup_category(category)
+              lookup_category(category, **selection)
             elsif intent
-              results = ContextCompiler.match_tools(intent, limit: 5)
+              results = Legion::MCP::ContextCompiler.match_tools(intent, limit: 5, **selection)
               text_response({ matched_tools: results })
             else
-              text_response(ContextCompiler.compressed_catalog)
+              text_response(Legion::MCP::ContextCompiler.compressed_catalog(**selection))
             end
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'legion.mcp.tools.discover_tools.call')
@@ -52,9 +67,9 @@ module Legion
 
           private
 
-          def resolve_schemas(tool_names, identity:)
-            governed = ToolGovernance.filter_tools(Server.tool_registry, identity)
-            schemas = DeferredRegistry.resolve_schemas(tool_names, governed)
+          def resolve_schemas(tool_names, identity:, tools: nil, **)
+            tools ||= Legion::MCP::ToolGovernance.filter_tools(Legion::MCP::Server.tool_registry, identity)
+            schemas = Legion::MCP::DeferredRegistry.resolve_schemas(tool_names, tools)
             if schemas.empty?
               error_response("No tools found matching: #{tool_names.join(', ')}")
             else
@@ -62,8 +77,8 @@ module Legion
             end
           end
 
-          def lookup_category(category)
-            result = ContextCompiler.category_tools(category.to_sym)
+          def lookup_category(category, **selection)
+            result = Legion::MCP::ContextCompiler.category_tools(category.to_sym, **selection)
             return error_response("Unknown category: #{category}") if result.nil?
 
             text_response(result)

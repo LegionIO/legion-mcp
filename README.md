@@ -90,6 +90,16 @@ a provider name after a refresh. For SDK roles and jobs, use the native
 name returned by `tools/list`. A separately registered underscore name
 belongs to its own handler and keeps its own grants.
 
+Host discovery owns its runner registrations. Removing or replacing a
+registration withdraws it from existing sessions immediately. Incremental
+discovery retains unrelated SDK tools and unchanged grants. Open a new
+session for the replacement.
+
+The summary, category, intent and schema requests to `legion.tools` use
+the same current registrations and grants as this session's `tools/list`.
+An empty summary category has an empty list and a zero count. Use
+`tools/list` for the full inventory, including tools without a category.
+
 Use the name returned by `tools/list` for the caller's session. When registry
 names share a 64-character prefix, the server now keeps each tool distinct.
 Valid short names take priority. A longer or conflicting name receives a

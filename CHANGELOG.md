@@ -1,5 +1,11 @@
 # legion-mcp Changelog
 
+## [0.9.11] - 2026-12-24
+
+### Fixed
+- Limit discovery summaries, category lookups, intent matches and schemas to this session's available tools. Keep the existing SDK context and category structure.
+- Withdraw host-discovered tools from retained MCP sessions as soon as the host removes or replaces the registration. Keep unrelated grants and manual SDK tools during incremental discovery.
+
 ## [0.9.10] - 2026-12-24
 
 ### Fixed
