@@ -1,5 +1,10 @@
 # legion-mcp Changelog
 
+## [0.9.10] - 2026-12-24
+
+### Fixed
+- Keep the ten native MCP tools under their dotted protocol names on every SDK build. Preserve model-facing names, independent registrations and their explicit aliases.
+
 ## [0.9.9] - 2026-12-24
 
 ### Fixed

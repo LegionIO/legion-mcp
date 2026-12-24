@@ -200,9 +200,7 @@ module Legion
       def register_from_settings_extensions
         entries = Legion::Settings::Extensions.tools
         log.debug("[mcp][discovery] action=register_from_settings_extensions entries=#{entries.size}")
-        names = Legion::MCP::ToolNames.assign(entries: entries)
-        entries.each do |tool_entry|
-          name = names.fetch(tool_entry.fetch(:name).to_s)
+        Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: Legion::MCP::Server::MCP_SPECIFIC_TOOLS) do |tool_entry, name|
           next if Legion::MCP::Server.tool_registry.any? { |tc| tc.tool_name == name }
 
           adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: name)

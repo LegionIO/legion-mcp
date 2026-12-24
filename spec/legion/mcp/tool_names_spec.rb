@@ -72,6 +72,39 @@ RSpec.describe Legion::MCP::ToolNames do
     end
   end
 
+  it 'publishes one native name through rediscovery and retains explicit aliases and model registrations' do
+    native = server::MCP_SPECIFIC_TOOLS
+    dotted = native.map(&:tool_name)
+    entries.replace([
+                      entries[0].merge(name: 'legion_plan', source: :manual),
+                      entries[1].merge(name: 'legion:tools'),
+                      entries[2].merge(name: 'audit_copy', source: :manual, tool_class: Legion::MCP::Tools::ToolAudit)
+                    ])
+    allow(Legion::Settings::Extensions).to receive(:register_tool) do |name, metadata|
+      entries.reject! { |row| row[:name] == name }
+      entries << metadata.merge(name: name)
+    end
+
+    names = nil
+    3.times do
+      client = server.build(warm_embeddings: false)
+      assigned = described_class.assign(entries: entries)
+      expect(assigned.fetch('legion.tools')).to eq('legion_tools')
+      expect(assigned.fetch('legion:tools')).not_to eq('legion_tools')
+      expect(mapping(tools: Legion::MCP::CatalogDispatcher.generate_tools_from_catalog)).to eq(assigned)
+      names ||= dotted + ['legion_plan', 'audit_copy', assigned.fetch('legion:tools')]
+      expect(list(client: client).map { |item| item.fetch(:name) }).to match_array(names)
+      expect(client.tools.fetch('legion_plan').legion_tool_class).to equal(entries[0][:tool_class])
+      expect(client.tools.fetch('audit_copy').legion_tool_class).to equal(Legion::MCP::Tools::ToolAudit)
+      expect(entries.select { |row| row[:source] == :mcp_builtin }.map { |row| row[:name] }).to match_array(dotted)
+      Legion::MCP::FunctionDiscovery.register_from_settings_extensions
+      expect(server.tool_registry.map(&:tool_name)).to match_array(names)
+      server.rebuild_tool_registry
+      expect(list(client: client).map { |item| item.fetch(:name) }).to match_array(names)
+      expect(server.tool_registry.map(&:tool_name)).to match_array(names)
+    end
+  end
+
   it 'keeps a generated alias out of a literal grant and retires a stale binding on refresh' do
     server.rebuild_tool_registry
     identity = { user_id: 'fixture', role: :reader }

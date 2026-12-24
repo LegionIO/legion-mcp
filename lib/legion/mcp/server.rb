@@ -278,10 +278,8 @@ module Legion
         def load_tools_from_settings_extensions
           entries = Legion::Settings::Extensions.tools
           log.debug("[mcp][server] action=load_tools_from_settings_extensions entries=#{entries.size}")
-          names = Legion::MCP::ToolNames.assign(entries: entries)
           loaded = 0
-          entries.each do |tool_entry|
-            sanitized_name = names.fetch(tool_entry.fetch(:name).to_s)
+          Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: MCP_SPECIFIC_TOOLS) do |tool_entry, sanitized_name|
             next if @tool_registry.any? { |tc| tc.tool_name == sanitized_name }
 
             adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: sanitized_name)

@@ -27,6 +27,20 @@ module Legion
         end
       end
 
+      # A build publishes the native tools to Settings for model clients.
+      # Reserve those names even on the first SDK build, then skip only the
+      # exact rows published by this server. Keep explicit aliases intact.
+      def each_sdk_entry(entries:, builtins:, **)
+        names = assign(entries: entries + builtins.map { |tool| { name: tool.tool_name } })
+        entries.each do |entry|
+          tool = entry[:tool_class]
+          next if entry[:source] == :mcp_builtin && entry[:extension] == 'legion-mcp' && entry[:dispatch_type] == :class_call &&
+                  builtins.include?(tool) && entry[:name] == tool.tool_name
+
+          yield entry, names.fetch(entry.fetch(:name).to_s)
+        end
+      end
+
       def previous_name(name:, **)
         name.to_s.gsub(INVALID, '_').slice(0, LIMIT)
       end

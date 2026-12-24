@@ -83,6 +83,13 @@ Remote tools are separate registry entries created by the federation client with
 
 ### Registry names and upgrades
 
+The SDK lists each native tool once under its dotted name, such as
+`legion.tools`. The model registry keeps its provider-compatible name,
+such as `legion_tools`. Earlier SDK builds could repeat a native tool under
+a provider name after a refresh. For SDK roles and jobs, use the native
+name returned by `tools/list`. A separately registered underscore name
+belongs to its own handler and keeps its own grants.
+
 Use the name returned by `tools/list` for the caller's session. When registry
 names share a 64-character prefix, the server now keeps each tool distinct.
 Valid short names take priority. A longer or conflicting name receives a
