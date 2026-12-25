@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
-require_relative 'utils'
-require_relative 'tool_adapter'
+require 'timeout'
+
+require 'legion/mcp/utils'
+require 'legion/mcp/tool_adapter'
 
 module Legion
   module MCP
@@ -11,13 +13,13 @@ module Legion
       module_function
 
       def mcp_log(level, event, **fields)
-        log.public_send(level, "[mcp] #{event} #{Utils.format_fields(fields)}")
+        log.public_send(level, "[mcp] #{event} #{Legion::MCP::Utils.format_fields(fields)}")
       end
 
       def dispatch(runner_class:, function:, params:, source: :mcp)
         mcp_log :info, 'catalog.dispatch.start',
                 runner_class: runner_class, function: function, source: source,
-                params: Utils.summarize_params(params)
+                params: Legion::MCP::Utils.summarize_params(params)
         unless defined?(Legion::Ingress)
           mcp_log :warn, 'catalog.dispatch.skipped',
                   runner_class: runner_class, function: function,
@@ -35,7 +37,7 @@ module Legion
         )
         mcp_log :info, 'catalog.dispatch.complete',
                 runner_class: runner_class, function: function, source: source,
-                result: Utils.summarize_result(result)
+                result: Legion::MCP::Utils.summarize_result(result)
         result
       end
 
@@ -64,15 +66,11 @@ module Legion
 
       def wire_dispatch(klass, runner_class_str, function_name, tool_name_val)
         klass.define_singleton_method(:call) do |**params|
-          log.info("[mcp] catalog.tool_call.start #{Utils.format_fields(
+          log.info("[mcp] catalog.tool_call.start #{Legion::MCP::Utils.format_fields(
             tool_name: tool_name_val, runner_class: runner_class_str,
-            function: function_name, params: Utils.summarize_params(params)
+            function: function_name, params: Legion::MCP::Utils.summarize_params(params)
           )}")
-          result = CatalogDispatcher.dispatch(
-            runner_class: runner_class_str,
-            function:     function_name,
-            params:       params
-          )
+          result = Legion::MCP::CatalogDispatcher.dispatch(runner_class: runner_class_str, function: function_name, params: params)
 
           if result.nil?
             text = Legion::JSON.dump({ error: 'Ingress not available' })
@@ -80,12 +78,14 @@ module Legion
           else
             text = Legion::JSON.dump(result)
             response = ::MCP::Tool::Response.new([{ type: 'text', text: text }])
-            log.info("[mcp] catalog.tool_call.complete #{Utils.format_fields(
+            log.info("[mcp] catalog.tool_call.complete #{Legion::MCP::Utils.format_fields(
               tool_name: tool_name_val, runner_class: runner_class_str,
-              function: function_name, result: Utils.summarize_result(response)
+              function: function_name, result: Legion::MCP::Utils.summarize_result(response)
             )}")
             response
           end
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.catalog_dispatcher.call')
           text = Legion::JSON.dump({ error: e.message })
@@ -100,7 +100,7 @@ module Legion
         names = Legion::MCP::ToolNames.assign(entries: entries)
         entries.filter_map do |entry|
           Legion::MCP::ToolAdapter.registry_tool(entry: entry, name: names.fetch(entry.fetch(:name).to_s))
-        rescue StandardError => e
+        rescue IOError, SystemCallError, Timeout::Error => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.catalog_dispatcher.generate_tools_from_catalog')
           nil
         end

@@ -60,6 +60,8 @@ module Legion
             else
               text_response(Legion::MCP::ContextCompiler.compressed_catalog(**selection))
             end
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'legion.mcp.tools.discover_tools.call')
             error_response("Failed: #{e.message}")

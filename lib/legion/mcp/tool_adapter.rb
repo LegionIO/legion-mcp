@@ -24,6 +24,8 @@ module Legion
               text = result.is_a?(String) ? result : Legion::JSON.dump(result)
               ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: result.is_a?(Hash) && result[:error])
             end
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
                                                          operation: 'legion.mcp.tool_adapter.from_legion_tool')
@@ -84,20 +86,18 @@ module Legion
           call_method = instance.method(:call)
           return instance.call if call_method.arity.zero? && args.empty?
 
-          if keyword_callable_method?(call_method)
-            begin
-              instance.call(**args)
-            rescue ArgumentError => e
-              handle_exception(e, level: :debug, handled: true, operation: 'mcp.tool_adapter.dispatch_tool_instance')
-              instance.call(args)
-            end
-          else
-            instance.call(args)
-          end
-        end
+          # An ArgumentError can come from inside the tool after it has already run.
+          parameters = call_method.parameters
+          return instance.call(args) if parameters.assoc(:req)
+          return instance.call(**args) if parameters.assoc(:keyrest)
 
-        def keyword_callable_method?(call_method)
-          call_method.parameters.any? { |type, _name| %i[key keyreq keyrest].include?(type) }
+          keywords = parameters.filter_map { |type, name| name if %i[key keyreq].include?(type) }
+          return instance.call(args) if keywords.empty?
+          # Legacy handlers can take an options hash plus named control keywords.
+          # Keep an unrecognized key in the original hash, including sibling keys.
+          return instance.call(args) if (parameters.assoc(:opt) || parameters.assoc(:rest)) && (args.keys - keywords).any?
+
+          instance.call(**args)
         end
 
         def result_to_response(result)
@@ -128,6 +128,8 @@ module Legion
                        dispatch_tool_class(entry[:tool_class], entry[:name], args)
                      end
             result_to_response(result)
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
                                                          operation: 'legion.mcp.tool_adapter.build_from_metadata')

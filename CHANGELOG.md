@@ -1,5 +1,12 @@
 # legion-mcp Changelog
 
+## [0.9.12] - 2026-12-24
+
+### Fixed
+- Surface programming errors during discovery and registration. Allow another discovery pass after a failed callback and warn on temporary I/O failures.
+- Preserve programming errors from session availability callbacks. Report recoverable tool failures through the original logger and return the MCP tool error.
+- Choose positional or keyword arguments before calling an instance tool. Preserve legacy options hashes and avoid invoking the tool twice after an internal argument error.
+
 ## [0.9.11] - 2026-12-24
 
 ### Fixed
