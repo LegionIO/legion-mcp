@@ -4,7 +4,7 @@
 
 This gem is a **core Legion library**, not a LEX extension. It does not provide a general-purpose LLM host, an HTTP deployment platform, or a complete authentication/authorization deployment by itself.
 
-- **Source version:** 0.9.6
+- **Source version:** 0.9.7
 - **Ruby:** >= 3.4
 - **License:** Apache-2.0
 - **Source:** [LegionIO/legion-mcp](https://github.com/LegionIO/legion-mcp)
@@ -14,7 +14,7 @@ This gem is a **core Legion library**, not a LEX extension. It does not provide 
 Add the gem to the application bundle:
 
 ```ruby
-gem 'legion-mcp', '~> 0.9', '>= 0.9.6'
+gem 'legion-mcp', '~> 0.9', '>= 0.9.7'
 ```
 
 Then install:
@@ -81,6 +81,39 @@ legionio serve mcp http --host 127.0.0.1 --port 9393
 
 Remote tools are separate registry entries created by the federation client with `dispatch_type: :mcp_remote`. They are not part of the ten-tool built-in registry.
 
+### Registry names and upgrades
+
+The SDK lists each native tool once under its dotted name, such as
+`legion.tools`. The model registry keeps its provider-compatible name,
+such as `legion_tools`. Earlier SDK builds could repeat a native tool under
+a provider name after a refresh. For SDK roles and jobs, use the native
+name returned by `tools/list`. A separately registered underscore name
+belongs to its own handler and keeps its own grants.
+
+Host discovery owns its runner registrations. Removing or replacing a
+registration withdraws it from existing sessions immediately. Incremental
+discovery retains unrelated SDK tools and unchanged grants. Open a new
+session for the replacement.
+
+The summary, category, intent and schema requests to `legion.tools` use
+the same current registrations and grants as this session's `tools/list`.
+An empty summary category has an empty list and a zero count. Use
+`tools/list` for the full inventory, including tools without a category.
+
+Use the name returned by `tools/list` for the caller's session. When registry
+names share a 64-character prefix, the server now keeps each tool distinct.
+Valid short names take priority. A longer or conflicting name receives a
+stable suffix derived from its full registration. The remote server still
+receives the original name.
+
+Before upgrading, compare explicit role lists, risk mappings, deferred
+loading overrides and job grants with the tool names in the new catalog.
+An old truncated name can correspond to several tools. Confirm its intended
+owner before updating a grant. A changed registration requires a fresh
+session. Listing or renaming a tool never registers an additional runner.
+For names that change, a stricter legacy risk tier still applies until you
+set an explicit tier for the new name. A lower legacy tier grants no extra access.
+
 Every MCP tool descriptor has an `inputSchema`. Deferred descriptors may omit optional metadata, but they do not omit the schema or required arguments.
 
 When a tool declares an integer argument, Legion accepts a quoted decimal integer such as `"2"` and passes `2` to the handler. The same rule applies to declared object properties and array items. Numeric identifiers stay strings when the schema permits strings. The MCP SDK still enforces required fields, ranges, enums and other constraints.
@@ -119,8 +152,12 @@ Schema resolution is evaluated against the identity-scoped, governed tool regist
 
 ### Tool embedding reuse
 
-Concurrent calls to `Legion::MCP.server` share one server build. When Legion LLM
-is running, MCP embeds the first tool to identify the active model, embedding
+Concurrent calls to `Legion::MCP.server` share one SDK server build. The builder
+publishes the configured server before warming the embedding index. Other
+callers can use it during warmup. Readers use a complete snapshot of the index
+and its embedder while a replacement is built. Resetting the index discards pending results.
+
+When Legion LLM is running, MCP embeds the first tool to identify the active model, embedding
 space and vector width. It looks up the catalog in the optional host cache
 by content hash and model, then embeds only the remaining misses. A fully
 cached catalog needs one routed request, which the router may serve from
@@ -243,7 +280,25 @@ server = Legion::MCP.server_for(
 
 The gem provides tool-level filtering and optional audit events. Deployment-level TLS, proxy policy, token delivery, network isolation, and the trustworthiness of an externally supplied identity remain application responsibilities.
 
+The `mcp.audit` exchange publishes tool, client and governance events with an
+ISO 8601 `timestamp` in the JSON body. The AMQP `timestamp` property records
+publication time in integer Unix seconds.
+
 Revocation and regrant apply to tools already registered on a retained server. Rebuild the server when its available tool set changes. Direct Ruby APIs such as `TierRouter.route` execute outside the SDK `tools/call` wrapper and are not an authorization boundary for untrusted requests.
+
+### Tools for one job
+
+After the host has registered its tools, use `Legion::MCP::Server.for_tools` to give an in-process job a fixed set of tools. Supply the verified identity and the exact tool names permitted for this operation.
+
+```ruby
+session = Legion::MCP::Server.for_tools(
+  identity: verified_identity,
+  names: permitted_names,
+  conversation_id: job.id.to_s
+) { job.current? }
+```
+
+The optional block lets the host expire access when the job ends or the owner changes. The SDK checks it when listing tools and before and after a call. A late result is withheld. A new tool registration requires a fresh session. Session creation reuses the catalog without changing the shared server or rebuilding embeddings.
 
 ## Federation with remote MCP servers
 
@@ -266,7 +321,9 @@ The client supports configured `stdio`, `http`, and `streamable_http` server ent
 }
 ```
 
-The registry APIs are available for application integration:
+Creating the local SDK server does not register remote clients. A host can load
+configured servers with `Client.boot` or add a server explicitly. Neither action
+opens the connection.
 
 ```ruby
 require 'legion/mcp'
@@ -282,13 +339,17 @@ Legion::MCP::Client.register(
 Legion::MCP::Client.shutdown
 ```
 
-`Pool.all_tools` is intended to fetch healthy-server catalogs and register
-remote entries as `:mcp_remote`. In the 0.9.3 wrapper, do not treat it as a
-working connectivity probe: the current pool/connection path can recursively
-lock while creating a connection, and the connection path does not perform the
-MCP SDK `connect` handshake before its first request. These are known
-federation limitations of this release, so test the selected MCP SDK transport
-and remote service in the target deployment before relying on federation.
+`Legion::MCP::Client::Pool.all_tools` lists tools from healthy servers and registers
+remote entries as `:mcp_remote`. With registered servers, the first listing and
+the first read after cache expiry run synchronously. During a refresh, concurrent
+readers get the last complete list, or an empty list
+if the first listing is still in progress. A pool reset detaches old connections
+before closing them. Shutdown and deregistration withdraw the registration first.
+
+If a tool call overlaps another operation on a connected HTTP client, the call uses
+a temporary session with its own trace headers. A busy stdio connection raises
+`Legion::MCP::Client::ConnectionError` because the child process has one response
+reader. Verify your selected transport with the remote service before deployment.
 
 ## Tiered routing and learned patterns
 

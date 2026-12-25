@@ -1,87 +1,98 @@
 # frozen_string_literal: true
 
+require 'concurrent/atomic/atomic_reference'
+require 'concurrent/map'
+require 'legion/logging/helper'
+require 'legion/mcp/client/connection'
+require 'legion/mcp/client/server_registry'
+require 'legion/settings/extensions'
+require 'timeout'
+
 module Legion
   module MCP
     module Client
       module Pool
-        @connections = {}
-        @mutex = Mutex.new
+        @connections = Concurrent::AtomicReference.new(Concurrent::Map.new)
 
-        extend Legion::Logging::Helper
+        class << self
+          include Legion::Logging::Helper
 
-        module_function
-
-        def connection_for(server_name)
-          @mutex.synchronize do
-            if @connections.key?(server_name)
-              log.debug("[mcp][pool] action=connection_for server=#{server_name} cached=true")
-              return @connections[server_name]
-            end
-
-            config = ServerRegistry.servers[server_name]
-            unless config
-              log.debug("[mcp][pool] action=connection_for server=#{server_name} found=false")
-              return nil
-            end
-
-            log.debug("[mcp][pool] action=connection_for server=#{server_name} creating=true")
-            conn = Connection.new(name: server_name, **config.except(:registered_at, :source))
-            @connections[server_name] = conn
+          # Preserve the positional server name used by the adapter and the LLM dispatcher.
+          def connection_for(server_name, **)
+            connections = @connections.get
+            config = Legion::MCP::Client::ServerRegistry.servers[server_name]
+            pooled_connection(connections: connections, name: server_name, config: config) if config
           end
-        end
 
-        def all_tools
-          healthy = ServerRegistry.healthy_servers
-          log.debug("[mcp][pool] action=all_tools healthy_servers=#{healthy.size}")
-          healthy.flat_map do |name, _config|
-            conn = connection_for(name)
-            next [] unless conn
-
-            conn.tools.map do |tool|
-              tool_entry = {
-                name:          tool[:name],
-                description:   tool[:description],
-                input_schema:  tool[:input_schema],
-                tool_class:    nil,
-                dispatch_type: :mcp_remote,
-                extension:     "mcp:#{name}",
-                source:        :mcp_remote,
-                mcp_server:    name
-              }
-              # Register into the central registry so LLM pipeline sees these too
-              if Legion::Settings::Extensions.respond_to?(:register_tool)
-                Legion::Settings::Extensions.register_tool(tool[:name], tool_entry)
-              end
-              tool_entry
-            end
-          rescue StandardError => e
-            handle_exception(e, level: :warn, operation: 'legion.mcp.client.pool.all_tools')
-            ServerRegistry.mark_unhealthy(name)
-            []
+          def all_tools(**)
+            discover(force_refresh: false)
           end
-        end
 
-        def refresh_tools!
-          log.debug("[mcp][pool] action=refresh_tools connections=#{@connections.size}")
-          @mutex.synchronize do
-            @connections.each_value do |conn|
-              conn.tools(force_refresh: true)
-            rescue StandardError => e
-              handle_exception(e, level: :debug, operation: 'legion.mcp.client.pool.refresh_tools!')
-            end
+          def refresh_tools!(**)
+            discover(force_refresh: true)
           end
-          all_tools
-        end
 
-        def reset!
-          log.debug("[mcp][pool] action=reset connections=#{@connections.size}")
-          @mutex.synchronize do
-            @connections.each_value do |connection|
+          def reset!(**)
+            # Detach the entire pool before closing any potentially slow transport.
+            retired = @connections.get_and_set(Concurrent::Map.new)
+            log.debug("[mcp][pool] action=reset connections=#{retired.size}")
+            retired.each_value do |connection|
               connection.disconnect
-            rescue StandardError => e
-              handle_exception(e, level: :debug, operation: 'legion.mcp.client.pool.reset!')
+            rescue Legion::MCP::Client::ConnectionError, IOError, SystemCallError, Timeout::Error => e
+              handle_exception(e, level: :warn, operation: 'legion.mcp.client.pool.reset!')
             end
-            @connections.clear
+            {}
+          end
+
+          private
+
+          def pooled_connection(connections:, name:, config:, **)
+            # Construction only records configuration. The connection owns remote I/O.
+            connection = connections.compute_if_absent(name) do
+              Legion::MCP::Client::Connection.new(name: name, **config.except(:registered_at, :source))
+            end
+            connection if @connections.get.equal?(connections)
+          end
+
+          def discover(force_refresh:, **)
+            connections = @connections.get
+            healthy = Legion::MCP::Client::ServerRegistry.healthy_servers
+            action = force_refresh ? 'refresh_tools!' : 'all_tools'
+            log.debug("[mcp][pool] action=#{action} healthy_servers=#{healthy.size}")
+            healthy.flat_map do |name, config|
+              break [] unless @connections.get.equal?(connections)
+
+              connection = pooled_connection(connections: connections, name: name, config: config)
+              next [] unless connection
+
+              tools = connection.tools(force_refresh: force_refresh)
+              # A late response from an old pool must not publish into its replacement.
+              break [] unless @connections.get.equal?(connections)
+
+              tools.map { |tool| register_tool(server: name, tool: tool) }
+            rescue Legion::MCP::Client::ConnectionError, IOError, SystemCallError, Timeout::Error => e
+              handle_exception(e, level: :warn, operation: "legion.mcp.client.pool.#{action}", server: name)
+              break [] unless @connections.get.equal?(connections)
+
+              # A failed forced refresh does not invalidate an existing connection's cache.
+              Legion::MCP::Client::ServerRegistry.mark_unhealthy(name) unless force_refresh && connection&.connected?
+              []
+            end
+          end
+
+          def register_tool(server:, tool:, **)
+            entry = {
+              name:          tool[:name],
+              description:   tool[:description],
+              input_schema:  tool[:input_schema],
+              tool_class:    nil,
+              dispatch_type: :mcp_remote,
+              extension:     "mcp:#{server}",
+              source:        :mcp_remote,
+              mcp_server:    server
+            }
+            Legion::Settings::Extensions.register_tool(tool[:name], entry)
+            entry
           end
         end
       end

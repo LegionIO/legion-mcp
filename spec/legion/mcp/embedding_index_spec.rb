@@ -131,6 +131,104 @@ RSpec.describe Legion::MCP::EmbeddingIndex do
       allow(cache).to receive(:bulk_lookup).and_raise(ArgumentError, 'bad signature')
       expect { described_class.build_from_tool_data(tool_data) }.to raise_error(ArgumentError, 'bad signature')
     end
+
+    it 'cancels remaining model work when the registry resets during cache lookup' do
+      allow(cache).to receive(:bulk_lookup) do
+        described_class.reset!
+        {}
+      end
+      described_class.build_from_tool_data(tool_data)
+      expect(llm).to have_received(:embed).once
+      expect(cache).not_to have_received(:bulk_store)
+      expect(described_class).not_to be_populated
+    end
+
+    it 'does not publish a completed index after a reset during cache storage' do
+      allow(cache).to receive(:bulk_store) { described_class.reset! }
+      described_class.build_from_tool_data(tool_data)
+      expect(cache).to have_received(:bulk_store).once
+      expect(described_class.index).to be_empty
+      expect(described_class.embedder).to be_nil
+    end
+  end
+
+  describe 'snapshot publication' do
+    it 'serves the previous snapshot during a slow build and lets a newer build win' do
+      described_class.build_from_tool_data(tool_data.first(1), embedder: fake_embedder)
+      pending = Fiber.new do
+        described_class.build_from_tool_data(tool_data, embedder: ->(_text) { Fiber.yield(:embedding) })
+      end
+      expect(pending.resume).to eq(:embedding)
+      expect(described_class.size).to eq(1)
+      expect(described_class.coverage).to eq(1.0)
+      expect(described_class.embedder).to equal(fake_embedder)
+      expect(described_class.semantic_match('task').map { |row| row[:name] }).to eq(['legion.run_task'])
+
+      replacement = ->(_text) { [1.0] }
+      described_class.build_from_tool_data(tool_data.last(1), embedder: replacement)
+      pending.resume([1.0, 0.0])
+      expect(pending).not_to be_alive
+      expect(described_class.embedder).to equal(replacement)
+      expect(described_class.semantic_match('status')).to eq([{ name: 'legion.get_status', score: 1.0 }])
+    end
+
+    it 'retires the older build even while its replacement is still embedding' do
+      described_class.build_from_tool_data(tool_data.first(1), embedder: fake_embedder)
+      old, replacement = tool_data.drop(1).map do |tool|
+        Fiber.new { described_class.build_from_tool_data([tool], embedder: ->(_text) { Fiber.yield(:embedding) }) }
+      end
+      expect(old.resume).to eq(:embedding)
+      expect(replacement.resume).to eq(:embedding)
+      old.resume([2.0])
+      expect(described_class.index.keys).to eq(['legion.run_task'])
+      expect(described_class.embedder).to equal(fake_embedder)
+      replacement.resume([3.0])
+      expect(described_class.index.keys).to eq(['legion.get_status'])
+    end
+
+    it 'invalidates a registry read that spans a reset before calling the embedder' do
+      expect(fake_embedder).not_to receive(:call)
+      described_class.build_from_tool_data(embedder: fake_embedder) do
+        described_class.reset!
+        tool_data
+      end
+      expect(described_class).not_to be_populated
+    end
+
+    it 'preserves the last good snapshot on a failed rebuild and clears it for an empty catalog' do
+      described_class.build_from_tool_data(tool_data, embedder: fake_embedder)
+      previous = described_class.index
+      described_class.build_from_tool_data(tool_data, embedder: ->(_text) { nil })
+      expect(described_class.index).to equal(previous)
+      expect(described_class.embedder).to equal(fake_embedder)
+
+      described_class.build_from_tool_data([], embedder: fake_embedder)
+      expect(described_class).not_to be_populated
+      expect(described_class.embedder).to be_nil
+    end
+
+    it 'keeps each query on one snapshot when its embedder triggers a replacement' do
+      embedder = lambda do |text|
+        described_class.build_from_tool_data(tool_data.last(1), embedder: fake_embedder) if text == 'query'
+        [1.0]
+      end
+      described_class.build_from_tool_data(tool_data.first(1), embedder: embedder)
+      expect(described_class.semantic_match('query')).to eq([{ name: 'legion.run_task', score: 1.0 }])
+      expect(described_class.index.keys).to eq(['legion.get_status'])
+    end
+
+    it 'publishes immutable entries without taking ownership of caller buffers' do
+      name = +'legion.mutable'
+      vector = [2.0]
+      described_class.build_from_tool_data([tool_data.first.merge(name: name)], embedder: ->(_text) { vector })
+      name.replace('renamed')
+      vector[0] = 3.0
+      entry = described_class.entry('legion.mutable')
+      expect(described_class.index).to be_frozen
+      expect(entry).to be_frozen
+      expect(entry.values).to all(be_frozen)
+      expect(entry[:vector]).to eq([2.0])
+    end
   end
 
   describe '.build_from_tool_data' do
@@ -326,17 +424,11 @@ RSpec.describe Legion::MCP::EmbeddingIndex do
     end
 
     it 'returns a fractional ratio when only some entries have vectors' do
-      described_class.build_from_tool_data(tool_data, embedder: fake_embedder)
-      # Inject an entry without a vector to simulate partial coverage
-      described_class.mutex.synchronize do
-        described_class.index['legion.no_vector'] = {
-          name:           'legion.no_vector',
-          composite_text: 'no vector tool',
-          vector:         nil,
-          built_at:       Time.now
-        }
-      end
-      # 3 with vectors out of 4 total
+      tools = tool_data + [{ name: 'legion.no_vector', description: 'No vector tool', params: [] }]
+      embedder = ->(text) { fake_embedder.call(text) unless text.start_with?('legion.no_vector') }
+      described_class.build_from_tool_data(tools, embedder: embedder)
+      expect(described_class.size).to eq(3)
+      expect(described_class.entry('legion.no_vector')).to be_nil
       expect(described_class.coverage).to be_within(0.01).of(0.75)
     end
   end

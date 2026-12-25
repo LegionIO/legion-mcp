@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/mcp/tool_input_schema'
+require 'legion/mcp/tool_names'
 
 module Legion
   module MCP
@@ -8,14 +9,9 @@ module Legion
       extend Legion::Logging::Helper
 
       class << self
-        MCP_NAME_PATTERN = /[^a-zA-Z0-9_-]/
+        def sanitize_tool_name(name) = Legion::MCP::ToolNames.sanitize(name: name)
 
-        def sanitize_tool_name(name)
-          name.to_s.gsub(MCP_NAME_PATTERN, '_').slice(0, 64)
-        end
-
-        def from_legion_tool(tool_class)
-          safe_name = sanitize_tool_name(tool_class.tool_name)
+        def from_legion_tool(tool_class, safe_name: sanitize_tool_name(tool_class.tool_name), **)
           log.debug("[mcp][adapter] action=from_legion_tool tool=#{safe_name}")
           adapter = build_adapter(name: safe_name, description: tool_class.description, schema: tool_class.input_schema) do |arguments|
             result = tool_class.call(**arguments)
@@ -28,6 +24,8 @@ module Legion
               text = result.is_a?(String) ? result : Legion::JSON.dump(result)
               ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: result.is_a?(Hash) && result[:error])
             end
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
                                                          operation: 'legion.mcp.tool_adapter.from_legion_tool')
@@ -40,14 +38,22 @@ module Legion
         # Builds an MCP tool from a Settings::Extensions registry entry hash.
         # If the entry contains a loaded tool_class, delegates to from_legion_tool.
         # Otherwise builds a thin adapter from the metadata alone.
-        def from_registry_entry(entry)
-          tool_class = entry[:tool_class]
-          dispatch = entry[:dispatch_type]
-          log.debug("[mcp][adapter] action=from_registry_entry name=#{entry[:name]} " \
-                    "dispatch_type=#{dispatch} has_class=#{!tool_class.nil?}")
-          return from_legion_tool(tool_class) if tool_class.is_a?(Class) && tool_class.respond_to?(:tool_name)
+        def from_registry_entry(entry) = registry_tool(entry: entry)
 
-          build_from_metadata(entry)
+        def registry_tool(entry:, name: nil, **)
+          tool_class = entry[:tool_class]
+          loaded = tool_class.is_a?(Class) && tool_class.respond_to?(:tool_name)
+          name ||= sanitize_tool_name(loaded ? tool_class.tool_name : entry[:name])
+          log.debug("[mcp][adapter] action=from_registry_entry name=#{name} dispatch_type=#{entry[:dispatch_type]}")
+          adapter = if loaded
+                      from_legion_tool(tool_class, safe_name: name)
+                    else
+                      build_from_metadata(entry, entry_name: name)
+                    end
+          # Keep the original entry for reverse lookup. Remote dispatch also
+          # needs its unmodified server-side name, never the protocol alias.
+          adapter.define_singleton_method(:legion_tool_entry) { entry }
+          adapter
         end
 
         private
@@ -80,20 +86,18 @@ module Legion
           call_method = instance.method(:call)
           return instance.call if call_method.arity.zero? && args.empty?
 
-          if keyword_callable_method?(call_method)
-            begin
-              instance.call(**args)
-            rescue ArgumentError => e
-              handle_exception(e, level: :debug, handled: true, operation: 'mcp.tool_adapter.dispatch_tool_instance')
-              instance.call(args)
-            end
-          else
-            instance.call(args)
-          end
-        end
+          # An ArgumentError can come from inside the tool after it has already run.
+          parameters = call_method.parameters
+          return instance.call(args) if parameters.assoc(:req)
+          return instance.call(**args) if parameters.assoc(:keyrest)
 
-        def keyword_callable_method?(call_method)
-          call_method.parameters.any? { |type, _name| %i[key keyreq keyrest].include?(type) }
+          keywords = parameters.filter_map { |type, name| name if %i[key keyreq].include?(type) }
+          return instance.call(args) if keywords.empty?
+          # Legacy handlers can take an options hash plus named control keywords.
+          # Keep an unrecognized key in the original hash, including sibling keys.
+          return instance.call(args) if (parameters.assoc(:opt) || parameters.assoc(:rest)) && (args.keys - keywords).any?
+
+          instance.call(**args)
         end
 
         def result_to_response(result)
@@ -107,13 +111,12 @@ module Legion
           end
         end
 
-        def build_from_metadata(entry)
-          entry_name = sanitize_tool_name(entry[:name])
+        def build_from_metadata(entry, entry_name:)
           log.debug("[mcp][adapter] action=build_from_metadata tool=#{entry_name} " \
                     "dispatch_type=#{entry[:dispatch_type]}")
           entry_desc   = entry[:description] || ''
           entry_schema = entry[:input_schema].is_a?(Hash) ? entry[:input_schema] : { properties: {} }
-          adapter = build_adapter(name: entry_name, description: entry_desc, schema: entry_schema) do |args|
+          build_adapter(name: entry_name, description: entry_desc, schema: entry_schema) do |args|
             result = if entry[:dispatch_type] == :mcp_remote
                        server_name = entry[:mcp_server] || entry[:extension]&.sub(/\Amcp:/, '')
                        conn = Legion::MCP::Client::Pool.connection_for(server_name)
@@ -125,13 +128,13 @@ module Legion
                        dispatch_tool_class(entry[:tool_class], entry[:name], args)
                      end
             result_to_response(result)
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             Legion::MCP::ToolAdapter.handle_exception(e, level:     :warn,
                                                          operation: 'legion.mcp.tool_adapter.build_from_metadata')
             ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump({ error: e.message }) }], error: true)
           end
-          adapter.define_singleton_method(:legion_tool_entry) { entry }
-          adapter
         end
       end
     end

@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require 'timeout'
+
+require 'legion/logging/helper'
+
 module Legion
   module MCP
     module FunctionDiscovery
@@ -7,7 +11,7 @@ module Legion
 
       module_function
 
-      def discover_and_register # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
+      def discover_and_register
         return if @discovery_fired
 
         @discovery_fired = true
@@ -26,8 +30,14 @@ module Legion
           return
         end
 
-        return unless defined?(Legion::Extensions)
+        discover_extensions if defined?(Legion::Extensions)
+      rescue StandardError, NotImplementedError
+        # An aborted pass must not suppress discovery after the source is repaired.
+        @discovery_fired = false
+        raise
+      end
 
+      def discover_extensions
         extensions =
           if Legion::Extensions.respond_to?(:extensions)
             Legion::Extensions.extensions || []
@@ -38,10 +48,11 @@ module Legion
           next unless ext.respond_to?(:runner_modules)
 
           ext.runner_modules.each { |runner_mod| build_tools_from_runner(runner_mod) }
-        rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'legion.mcp.function_discovery.discover_and_register')
+        rescue IOError, SystemCallError, Timeout::Error => e
+          handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.discover_and_register')
         end
       end
+      private_class_method :discover_extensions
 
       def reset_discovery!
         @discovery_fired = false
@@ -175,8 +186,10 @@ module Legion
             if runner_ref.respond_to?(func_ref)
               begin
                 runner_ref.public_send(func_ref, **params)
+              rescue NameError, TypeError, ArgumentError, FrozenError
+                raise
               rescue StandardError => e
-                handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.call')
+                Legion::MCP::FunctionDiscovery.handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.call')
                 error = true
                 { error: e.message }
               end
@@ -200,13 +213,14 @@ module Legion
       def register_from_settings_extensions
         entries = Legion::Settings::Extensions.tools
         log.debug("[mcp][discovery] action=register_from_settings_extensions entries=#{entries.size}")
-        entries.each do |tool_entry|
-          next if Server.tool_registry.any? { |tc| tc.tool_name == tool_entry[:name] }
+        registered = Legion::MCP::Server.tool_registry.to_h { |tool| [tool.tool_name, true] }
+        Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: Legion::MCP::Server::MCP_SPECIFIC_TOOLS) do |tool_entry, name|
+          next if registered.include?(name)
 
-          adapter = ToolAdapter.from_registry_entry(tool_entry)
-          Server.register_tool(adapter) if adapter
-        rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'legion.mcp.function_discovery.register_from_settings_extensions')
+          adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: name)
+          Legion::MCP::Server.register_tool(adapter) if adapter
+        rescue IOError, SystemCallError, Timeout::Error => e
+          handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.register_from_settings_extensions')
         end
       end
     end

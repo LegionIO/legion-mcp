@@ -45,7 +45,13 @@ module Legion
       @tool_registry_lock = Mutex.new
 
       class << self # rubocop:disable Metrics/ClassLength
-        attr_reader :tool_registry, :current_identity, :conversation_id, :trace_id
+        attr_reader :current_identity, :conversation_id, :trace_id
+
+        # A host reload can retire the Settings entry between SDK builds.
+        # Listing and permission checks must see the withdrawal immediately.
+        def tool_registry
+          @tool_registry.reject { |tool| retired_host_tool?(tool: tool) }.freeze
+        end
 
         def rebuild_tool_registry
           log.debug("[mcp][server] action=rebuild_tool_registry mcp_specific=#{MCP_SPECIFIC_TOOLS.size}")
@@ -59,21 +65,26 @@ module Legion
 
         def register_tool(tool_class)
           @tool_registry_lock.synchronize do
-            return if tool_registry.any? { |tc| tc.tool_name == tool_class.tool_name }
+            index = @tool_registry.index { |tc| tc.tool_name == tool_class.tool_name }
+            return if index && !retired_host_tool?(tool: @tool_registry[index])
 
-            tool_registry << tool_class
+            if index
+              @tool_registry[index] = tool_class
+            else
+              @tool_registry << tool_class
+            end
             reset_caches!
             mcp_log :info, 'server.tool.registered',
-                    tool_name: tool_class.tool_name, registry_size: tool_registry.size
+                    tool_name: tool_class.tool_name, registry_size: @tool_registry.size
           end
         end
 
         def unregister_tool(tool_name)
           @tool_registry_lock.synchronize do
-            tool_registry.reject! { |tc| tc.tool_name == tool_name }
+            @tool_registry.reject! { |tc| tc.tool_name == tool_name }
             reset_caches!
             mcp_log :info, 'server.tool.unregistered',
-                    tool_name: tool_name, registry_size: tool_registry.size
+                    tool_name: tool_name, registry_size: @tool_registry.size
           end
         end
 
@@ -82,7 +93,7 @@ module Legion
           EmbeddingIndex.reset! if defined?(EmbeddingIndex) && EmbeddingIndex.respond_to?(:reset!)
         end
 
-        def build(identity: nil)
+        def build(identity: nil, warm_embeddings: true, **)
           identity = identity&.dup&.freeze
           context = {
             identity:        identity,
@@ -103,6 +114,7 @@ module Legion
           )
 
           configure_server(server, context: context)
+          populate_embedding_index if warm_embeddings
 
           mcp_log :info, 'server.build.complete',
                   identity: Utils.summarize_identity(identity),
@@ -111,12 +123,39 @@ module Legion
           server
         end
 
-        def populate_embedding_index(embedder: EmbeddingIndex.default_embedder)
+        # The host supplies an authenticated principal and exact protocol names.
+        # A background job must not rediscover tools, warm embeddings or change the
+        # identity used by the shared server. A new grant requires a new session.
+        def for_tools(identity:, names:, conversation_id: nil, trace_id: nil, **, &current)
+          raise ArgumentError, 'A scoped tool session requires a bound user or worker' unless bound_identity?(identity: identity)
+
+          unless names.is_a?(Array) && names.all? { |name| name.is_a?(String) && !name.strip.empty? }
+            raise ArgumentError, 'Tool names must be an array of nonempty strings'
+          end
+
+          context = Ractor.make_shareable({
+                                            identity:        identity,
+                                            conversation_id: conversation_id || Legion::MCP::TracingContext.generate_conversation_id,
+                                            trace_id:        trace_id || Legion::MCP::TracingContext.generate_trace_id
+                                          }, copy: true)
+          selected = tool_registry.select { |tool| names.include?(tool.tool_name) }
+          allowed = Legion::MCP::ToolGovernance.filter_tools(selected, context[:identity])
+          granted = allowed.to_h { |tool| [tool.tool_name, tool] }.freeze
+          scope = -> { current && !current.call ? {} : granted }
+          server = ::MCP::Server.new(name: 'legion', version: Legion::MCP::VERSION, tools: allowed, server_context: context)
+          discovery = install_deferred_tools_list_handler(server, identity: context[:identity], scope: scope)
+          install_tracing_tool_call_handler(server, context: context, scope: scope, discovery: discovery)
+          server
+        end
+
+        def populate_embedding_index(embedder: Legion::MCP::EmbeddingIndex.default_embedder, **)
           return unless embedder
 
-          tool_data = ContextCompiler.tool_index.values
-          EmbeddingIndex.build_from_tool_data(tool_data, embedder: embedder)
-          mcp_log :info, 'server.embedding_index.populated', tool_count: tool_data.size
+          # A registry reset can race with a previous reader filling the keyword cache.
+          index = Legion::MCP::EmbeddingIndex.build_from_tool_data(embedder: embedder) do
+            Legion::MCP::ContextCompiler.build_tool_index.values
+          end
+          mcp_log :info, 'server.embedding_index.populated', tool_count: index.size
         end
 
         def wire_observer(data)
@@ -157,21 +196,26 @@ module Legion
         end
 
         def build_filtered_tool_list(keywords: [], identity: @current_identity)
-          governed = ToolGovernance.filter_tools(tool_registry, identity)
-          tool_names = governed.map { |tc| tc.respond_to?(:tool_name) ? tc.tool_name : tc.name }
-          ranked     = UsageFilter.ranked_tools(tool_names, keywords: keywords)
-          result = ranked.filter_map do |name|
-            governed.find do |tc|
-              (tc.respond_to?(:tool_name) ? tc.tool_name : tc.name) == name
-            end
-          end
-          log.debug("[mcp][server] action=build_filtered_tool_list tools_before=#{tool_registry.size} " \
+          registry = tool_registry
+          governed = Legion::MCP::ToolGovernance.filter_tools(registry, identity)
+          by_name = governed.to_h { |tool| [tool.respond_to?(:tool_name) ? tool.tool_name : tool.name, tool] }
+          ranked = Legion::MCP::UsageFilter.ranked_tools(by_name.keys, keywords: keywords)
+          result = ranked.filter_map { |name| by_name[name] }
+          log.debug("[mcp][server] action=build_filtered_tool_list tools_before=#{registry.size} " \
                     "governed=#{governed.size} tools_after=#{result.size} " \
                     "identity=#{Utils.summarize_identity(identity)} keywords=#{keywords.size}")
           result
         end
 
         private
+
+        def bound_identity?(identity:, **)
+          return false unless identity.is_a?(Hash) && identity.keys.all?(Symbol)
+
+          identity.values_at(:user_id, :worker_id).any? do |id|
+            (id.is_a?(String) && !id.strip.empty?) || (id.is_a?(Integer) && id.positive?)
+          end
+        end
 
         def prepare_build(context:)
           run_function_discovery
@@ -194,13 +238,12 @@ module Legion
             end
           end
 
-          install_deferred_tools_list_handler(server, identity: context[:identity])
-          install_tracing_tool_call_handler(server, context: context)
+          discovery = install_deferred_tools_list_handler(server, identity: context[:identity])
+          install_tracing_tool_call_handler(server, context: context, discovery: discovery)
           register_mcp_tools_in_settings_extensions
 
           Patterns::Store.hydrate_from_l2 if defined?(Patterns::Store)
           ColdStart.load_community_patterns if defined?(ColdStart)
-          populate_embedding_index
 
           Resources::RunnerCatalog.register(server)
           Resources::ExtensionInfo.register_read_handler(server)
@@ -244,11 +287,10 @@ module Legion
           entries = Legion::Settings::Extensions.tools
           log.debug("[mcp][server] action=load_tools_from_settings_extensions entries=#{entries.size}")
           loaded = 0
-          entries.each do |tool_entry|
-            sanitized_name = ToolAdapter.sanitize_tool_name(tool_entry[:name])
+          Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: MCP_SPECIFIC_TOOLS) do |tool_entry, sanitized_name|
             next if @tool_registry.any? { |tc| tc.tool_name == sanitized_name }
 
-            adapter = ToolAdapter.from_registry_entry(tool_entry)
+            adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: sanitized_name)
             if adapter
               @tool_registry << adapter
               loaded += 1
@@ -272,55 +314,111 @@ module Legion
           Legion::LLM::OverrideConfidence.hydrate_from_apollo if Legion::LLM::OverrideConfidence.respond_to?(:hydrate_from_apollo)
         end
 
-        def install_deferred_tools_list_handler(server, identity:)
+        def install_deferred_tools_list_handler(server, identity:, scope: nil, **)
+          original = server.tools
+          available = lambda do
+            if scope
+              Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
+            else
+              build_filtered_tool_list(identity: identity).select do |tool|
+                current_registration?(original: original[tool.tool_name], active: tool)
+              end
+            end
+          end
+          builtin = Legion::MCP::Tools::DiscoverTools
+          if original[builtin.tool_name].equal?(builtin)
+            discovery = builtin.for_session(&available)
+            server.tools = original.merge(builtin.tool_name => discovery)
+          end
+
           handlers = server.instance_variable_get(:@handlers)
-          return unless handlers
+          return discovery unless handlers
 
           handlers[::MCP::Methods::TOOLS_LIST] = lambda { |_request|
-            tool_list = DeferredRegistry.build_tools_list(build_filtered_tool_list(identity: identity))
+            tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available.call)
             mcp_log :info, 'server.tools.list', total: tool_list.size
             { tools: tool_list }
           }
+          discovery
         end
 
-        def install_tracing_tool_call_handler(server, context:)
-          tracing_mod = build_tracing_module(context: context)
+        def install_tracing_tool_call_handler(server, context:, scope: nil, discovery: nil, **)
+          tracing_mod = build_tracing_module(context: context, scope: scope, discovery: discovery)
           server.singleton_class.prepend(tracing_mod)
         end
 
-        def build_tracing_module(context:)
+        # Only the host owns these registrations. A new literal name also
+        # takes precedence over a previously assigned protocol alias.
+        def retired_host_tool?(tool:, **)
+          return false unless tool.respond_to?(:legion_tool_entry)
+
+          entry = tool.legion_tool_entry
+          return false unless entry[:source] == :tools_discovery
+          return true unless Legion::Settings::Extensions.find_tool(entry[:name]) == entry
+
+          entry[:name] != tool.tool_name && Legion::Settings::Extensions.find_tool(tool.tool_name)&.fetch(:name) == tool.tool_name
+        end
+
+        # A retained SDK server may still own the old adapter after a rebuild.
+        # Reusing its alias does not transfer the original registration.
+        def current_registration?(original:, active:, **)
+          return true if original.equal?(active)
+          return false unless original.respond_to?(:legion_tool_entry) && active.respond_to?(:legion_tool_entry)
+
+          original.legion_tool_entry == active.legion_tool_entry
+        end
+
+        def permitted_tool?(scope:, name:, tool:, context:, **)
+          # Only registry adapters need a second registration check here.
+          if tool.respond_to?(:legion_tool_entry)
+            active = @tool_registry.find { |candidate| candidate.tool_name == name }
+            return false if retired_host_tool?(tool: tool)
+            return false unless current_registration?(original: tool, active: active)
+          end
+          return false if scope && (!scope.call[name].equal?(tool) || !tool_registry.include?(tool))
+
+          Legion::MCP::ToolGovernance.filter_tools([tool], context[:identity]).any?
+        end
+
+        def start_tool_trace(context:, request:, **)
+          trace = {
+            request_id:   Legion::MCP::TracingContext.generate_request_id(request&.dig(:_meta, :progressToken)),
+            exchange_id:  Legion::MCP::TracingContext.generate_exchange_id,
+            tool_call_id: Legion::MCP::TracingContext.generate_tool_call_id
+          }
+          Legion::MCP::TracingContext.set(conversation_id: context[:conversation_id], trace_id: context[:trace_id], **trace)
+          trace
+        end
+
+        def build_tracing_module(context:, scope: nil, discovery: nil, **)
           server_mod = self
           Module.new do
             define_method(:call_tool) do |request, **options|
-              request_id   = TracingContext.generate_request_id(request&.dig(:_meta, :progressToken))
-              exchange_id  = TracingContext.generate_exchange_id
-              tool_call_id = TracingContext.generate_tool_call_id
-
-              TracingContext.set(
-                conversation_id: context[:conversation_id],
-                request_id:      request_id,
-                exchange_id:     exchange_id,
-                tool_call_id:    tool_call_id,
-                trace_id:        context[:trace_id]
-              )
+              previous = Legion::MCP::TracingContext.current if scope
+              trace = server_mod.send(:start_tool_trace, context: context, request: request)
 
               start_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
               tool = tools[request&.dig(:name)]
-              result = if tool && ToolGovernance.filter_tools([tool], context[:identity]).empty?
-                         add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
-                         error_tool_response("Permission denied for tool: #{request[:name]}")
-                       else
-                         super(server_mod.send(:normalize_tool_request, request: request, tool: tool), **options)
-                       end
+              # Only this session's own discovery class represents the built-in grant.
+              tool = Legion::MCP::Tools::DiscoverTools if discovery && tool.equal?(discovery)
+              permitted = -> { server_mod.send(:permitted_tool?, scope: scope, name: request[:name], tool: tool, context: context) }
+              allowed = !tool || permitted.call
+              if allowed
+                result = super(server_mod.send(:normalize_tool_request, request: request, tool: tool), **options)
+                # An operation can lose its owner or permission while waiting on a tool.
+                allowed = permitted.call if scope && tool
+              end
+              unless allowed
+                add_instrumentation_data(tool_name: request[:name], tool_arguments: request[:arguments], error: :permission_denied)
+                result = error_tool_response("Permission denied for tool: #{request[:name]}")
+              end
               elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - start_time) * 1000).round(1)
 
-              server_mod.send(:emit_server_audit,
-                              context: context, params: request, result: result, request_id: request_id,
-                              exchange_id: exchange_id, tool_call_id: tool_call_id, duration_ms: elapsed)
+              server_mod.send(:emit_server_audit, context: context, params: request, result: result, duration_ms: elapsed, **trace)
 
               result
             ensure
-              TracingContext.clear
+              previous ? Legion::MCP::TracingContext.set(**previous) : Legion::MCP::TracingContext.clear
             end
           end
         end

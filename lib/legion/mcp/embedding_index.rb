@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'concurrent/atomic/atomic_reference'
 require 'timeout'
 require 'legion/logging/helper'
 
@@ -8,8 +9,11 @@ module Legion
     module EmbeddingIndex
       extend Legion::Logging::Helper
 
-      @mutex = Mutex.new
-      @index = {}
+      Snapshot = ::Data.define(:index, :embedder, :tool_count)
+      EMPTY = Snapshot.new(index: {}.freeze, embedder: nil, tool_count: 0)
+      private_constant :Snapshot, :EMPTY
+
+      @snapshot = Concurrent::AtomicReference.new(EMPTY)
 
       # The router chooses the embedding space. The first actual document
       # establishes it, including model revision, prefixes and dimensions.
@@ -31,8 +35,9 @@ module Legion
             return unless @model == model && @space_id == space && @dimensions == vector.size
           else
             @dimensions = vector.size
-            @model = model
-            @space_id = space
+            @model = model.dup.freeze
+            @space_id = space.dup.freeze
+            freeze
           end
           vector
         end
@@ -41,43 +46,69 @@ module Legion
 
       module_function
 
-      def build_from_tool_data(tool_data, embedder: default_embedder, **)
+      def build_from_tool_data(tool_data = nil, embedder: default_embedder, **)
+        raise ArgumentError, 'tool data or a registry reader is required' unless tool_data || block_given?
+
+        # A fresh identity retains the last complete index for readers. Reserve
+        # it before reading the registry so a concurrent reset wins publication.
+        generation = @snapshot.update(&:dup)
+        tool_data = yield if block_given?
         log.debug("[mcp][embedding] action=build_from_tool_data tools=#{tool_data.size} " \
                   "embedder_present=#{!embedder.nil?}")
         composites = tool_data.to_h do |tool|
-          [tool[:name], build_composite(tool[:name], tool[:description], tool[:params])]
+          [tool[:name], build_composite(tool[:name], tool[:description], tool[:params]).freeze]
         end
-        mutex.synchronize do
-          vectors = build_vectors(composites: composites, embedder: embedder)
-          entries = composites.filter_map do |name, text|
-            vector = vectors[name]
-            [name, { name: name, composite_text: text, vector: vector, built_at: Time.now }] if vector
-          end
-          @embedder = embedder
-          @index = entries.to_h
-        end
+        vectors = build_vectors(composites: composites, embedder: embedder, generation: generation)
+        return index if vectors.empty? && embedder && !composites.empty?
+
+        replacement = build_snapshot(composites: composites, vectors: vectors, embedder: embedder)
+        @snapshot.compare_and_set(generation, replacement)
+        index
       end
 
-      def build_vectors(composites:, embedder:, **)
-        return {} if composites.empty? || !embedder
+      def build_snapshot(composites:, vectors:, embedder:, **)
+        return EMPTY if vectors.empty?
+
+        entries = composites.filter_map do |name, text|
+          vector = vectors[name]
+          [name, { name: name, composite_text: text, vector: vector, built_at: Time.now.freeze }.freeze] if vector
+        end
+        Snapshot.new(index: entries.to_h.freeze, embedder: embedder, tool_count: composites.size)
+      end
+      private_class_method :build_snapshot
+
+      def build_vectors(composites:, embedder:, generation:, **)
+        return {} if composites.empty? || !embedder || !@snapshot.get.equal?(generation)
 
         vectors = {}
         if embedder.is_a?(RoutedEmbedder)
           name, text = composites.first
-          seed = safe_embed(text, embedder)
-          return {} unless seed
+          seed = document_vector(text: text, embedder: embedder)
+          return {} unless seed && @snapshot.get.equal?(generation)
 
           vectors[name] = seed
         end
 
+        complete_vectors(composites: composites, embedder: embedder, generation: generation, vectors: vectors)
+      end
+      private_class_method :build_vectors
+
+      def document_vector(text:, embedder:, **)
+        vector = safe_embed(text, embedder)
+        vector.dup.freeze if vector
+      end
+      private_class_method :document_vector
+
+      def complete_vectors(composites:, embedder:, generation:, vectors:, **)
         cache = cache_keys(composites: composites, embedder: embedder)
         hits = cache.empty? ? {} : cached_vectors(keys: cache, embedder: embedder)
         vectors = hits.merge(vectors)
         writes = []
         composites.each do |name, text|
+          return {} unless @snapshot.get.equal?(generation)
           next if hits.key?(name)
 
-          vector = vectors[name] || safe_embed(text, embedder)
+          vector = vectors[name] || document_vector(text: text, embedder: embedder)
           next unless vector
 
           vectors[name] = vector
@@ -85,16 +116,16 @@ module Legion
 
           writes << { content_hash: cache.fetch(name), model: embedder.model, tool_name: name, vector: vector }
         end
-        store_vectors(entries: writes) unless writes.empty?
+        store_vectors(entries: writes) if !writes.empty? && @snapshot.get.equal?(generation)
         vectors
       end
-      private_class_method :build_vectors
+      private_class_method :complete_vectors
 
       def cached_vectors(keys:, embedder:, **)
         hits = Legion::Tools::EmbeddingCache.bulk_lookup(content_hashes: keys.values.uniq, model: embedder.model)
         keys.each_with_object({}) do |(name, digest), result|
           vector = hits[digest]
-          result[name] = vector if valid_vector?(vector: vector, dimensions: embedder.dimensions)
+          result[name] = vector.dup.freeze if valid_vector?(vector: vector, dimensions: embedder.dimensions)
         end
       rescue IOError, SystemCallError, Timeout::Error => e
         handle_exception(e, level: :warn, operation: :mcp_embedding_lookup)
@@ -125,10 +156,11 @@ module Legion
       end
 
       def semantic_match(intent, limit: 5, **options)
-        snapshot, embedder = mutex.synchronize { [index, options.fetch(:embedder, @embedder)] }
+        current = @snapshot.get
+        snapshot = current.index
         return [] if snapshot.empty?
 
-        intent_vec = safe_embed(intent, embedder, task: :query)
+        intent_vec = safe_embed(intent, options.fetch(:embedder, current.embedder), task: :query)
         return [] unless intent_vec
 
         log.debug("[mcp][embedding] action=semantic_match index_size=#{snapshot.size} limit=#{limit}")
@@ -152,36 +184,32 @@ module Legion
       end
 
       def entry(tool_name)
-        mutex.synchronize { index[tool_name] }
+        index[tool_name]
       end
 
       def size
-        mutex.synchronize { index.size }
+        index.size
       end
 
       def populated?
-        mutex.synchronize { !index.empty? }
+        !index.empty?
       end
 
       def coverage
-        mutex.synchronize do
-          return 0.0 if index.empty?
+        current = @snapshot.get
+        return 0.0 if current.tool_count.zero?
 
-          with_vectors = index.values.count { |e| e[:vector] }
-          with_vectors.to_f / index.size
-        end
+        current.index.size.fdiv(current.tool_count)
       end
 
       def reset!(**)
-        mutex.synchronize do
-          @embedder = nil
-          @index = {}
-        end
+        @snapshot.set(EMPTY)
+        EMPTY.index
       end
 
-      def index = @index
+      def index = @snapshot.get.index
 
-      def mutex = @mutex
+      def embedder = @snapshot.get.embedder
 
       def build_composite(name, description, params)
         parts = [name, '--', description]

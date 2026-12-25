@@ -167,10 +167,7 @@ module Legion
       def try_embed(text)
         return nil unless defined?(Legion::MCP::EmbeddingIndex)
 
-        embedder = Legion::MCP::EmbeddingIndex.instance_variable_get(:@embedder)
-        return nil unless embedder
-
-        embedder.call(text)
+        Legion::MCP::EmbeddingIndex.embedder&.call(text)
       rescue StandardError => e
         handle_exception(e, level: :debug, operation: 'legion.mcp.observer.try_embed')
         nil

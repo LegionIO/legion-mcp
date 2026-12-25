@@ -89,10 +89,10 @@ module Legion
       # Merges CATEGORIES (hardcoded fallback) with any categories declared via the definition DSL
       # (mcp_category: on dynamically discovered tool classes).
       # @return [Array<Hash>] array of { category:, summary:, tool_count:, tools: }
-      def compressed_catalog
-        merged = merged_categories
-        merged.map do |category, config|
-          tool_names = config[:tools]
+      def compressed_catalog(tools: Legion::MCP::Server.tool_registry, **)
+        names = tools.map(&:tool_name)
+        merged_categories(tools: tools).map do |category, config|
+          tool_names = config[:tools] & names
           {
             category:   category,
             summary:    config[:summary],
@@ -106,11 +106,11 @@ module Legion
       # Checks CATEGORIES (hardcoded fallback) as well as definition-declared mcp_category on tool classes.
       # @param category_sym [Symbol] one of the CATEGORIES keys (or a definition-declared category)
       # @return [Hash, nil] { category:, summary:, tools: [{ name:, description:, params: }] } or nil
-      def category_tools(category_sym)
-        config = merged_categories[category_sym]
+      def category_tools(category_sym, tools: Legion::MCP::Server.tool_registry, **)
+        config = merged_categories(tools: tools)[category_sym]
         return nil unless config
 
-        index = tool_index
+        index = build_tool_index(tools: tools)
         tools = config[:tools].filter_map { |name| index[name] }
         return nil if tools.empty?
 
@@ -124,12 +124,12 @@ module Legion
       # Builds a merged category map: CATEGORIES constant as fallback, augmented by tool classes
       # that declare mcp_category: via the definition DSL.
       # @return [Hash<Symbol, Hash>] { category_sym => { tools: [...], summary: '...' } }
-      def merged_categories
+      def merged_categories(tools: Legion::MCP::Server.tool_registry, **)
         result = CATEGORIES.transform_values do |config|
           { tools: config[:tools].dup, summary: config[:summary] }
         end
 
-        Server.tool_registry.each do |klass|
+        tools.each do |klass|
           next unless klass.respond_to?(:mcp_category) && klass.mcp_category
 
           cat = klass.mcp_category.to_sym
@@ -163,8 +163,9 @@ module Legion
       # @param intent_string [String] natural language intent
       # @param limit [Integer] max results (default 5)
       # @return [Array<Hash>] array of { name:, description:, score: }
-      def match_tools(intent_string, limit: 5)
-        scored = scored_tools(intent_string)
+      def match_tools(intent_string, limit: 5, tools: nil, **)
+        index = tools ? build_tool_index(tools: tools) : tool_index
+        scored = scored_tools(intent_string, index: index)
                  .select { |entry| entry[:score].positive? }
                  .sort_by { |entry| -entry[:score] }
         scored.first(limit)
@@ -174,7 +175,13 @@ module Legion
       # Memoized — call reset! to clear.
       # @return [Hash<String, Hash>] { name:, description:, params: [String] }
       def tool_index
-        @tool_index ||= build_tool_index
+        tools = Legion::MCP::Server.tool_registry
+        cached = @tool_index
+        return cached.last if cached && cached.first == tools
+
+        index = build_tool_index(tools: tools)
+        @tool_index = [tools, index].freeze
+        index
       end
 
       # Clears the memoized tool_index.
@@ -183,8 +190,8 @@ module Legion
         Legion::MCP::EmbeddingIndex.reset! if defined?(Legion::MCP::EmbeddingIndex)
       end
 
-      def build_tool_index
-        Server.tool_registry.each_with_object({}) do |klass, idx|
+      def build_tool_index(tools: Legion::MCP::Server.tool_registry, **)
+        tools.each_with_object({}) do |klass, idx|
           raw_schema = klass.input_schema
           schema = raw_schema.is_a?(Hash) ? raw_schema : raw_schema.to_h
           properties = schema[:properties] || {}
@@ -196,15 +203,15 @@ module Legion
         end
       end
 
-      def scored_tools(intent_string)
+      def scored_tools(intent_string, index: tool_index, **)
         keywords = intent_string.downcase.split
         return [] if keywords.empty?
 
-        kw_scores = keyword_score_map(keywords)
-        sem_scores = semantic_score_map(intent_string)
+        kw_scores = keyword_score_map(keywords, index: index)
+        sem_scores = semantic_score_map(intent_string, index: index)
         use_semantic = !sem_scores.empty?
 
-        tool_index.values.map do |entry|
+        index.values.map do |entry|
           kw_raw = kw_scores[entry[:name]] || 0
           if use_semantic
             max_kw = kw_scores.values.max || 1
@@ -219,8 +226,8 @@ module Legion
         end
       end
 
-      def keyword_score_map(keywords)
-        tool_index.values.to_h do |entry|
+      def keyword_score_map(keywords, index: tool_index, **)
+        index.values.to_h do |entry|
           haystack = "#{entry[:name].downcase} #{entry[:description].downcase}"
           score = keywords.count { |kw| haystack.include?(kw) }
           name_terms = entry[:name].downcase.tr('._-', ' ').split
@@ -229,11 +236,12 @@ module Legion
         end
       end
 
-      def semantic_score_map(intent_string)
+      def semantic_score_map(intent_string, index: tool_index, **)
         return {} unless defined?(Legion::MCP::EmbeddingIndex) && Legion::MCP::EmbeddingIndex.populated?
 
-        Legion::MCP::EmbeddingIndex.semantic_match(intent_string, limit: tool_index.size).to_h do |result|
-          [result[:name], result[:score]]
+        matches = Legion::MCP::EmbeddingIndex.semantic_match(intent_string, limit: Legion::MCP::EmbeddingIndex.size)
+        matches.each_with_object({}) do |result, scores|
+          scores[result[:name]] = result[:score] if index.key?(result[:name])
         end
       end
     end

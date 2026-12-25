@@ -33,7 +33,12 @@ module Legion
         base = ALWAYS_LOADED.dup
         if Legion::Settings::Extensions.respond_to?(:filter_tools)
           always_entries = Legion::Settings::Extensions.filter_tools(deferred: false)
-          base |= always_entries.map { |e| Legion::MCP::ToolAdapter.sanitize_tool_name(e[:name]) } if always_entries.is_a?(Array)
+          if always_entries.is_a?(Array) && always_entries.any?
+            names = Legion::MCP::ToolNames.assign(entries: Legion::Settings::Extensions.tools)
+            base |= always_entries.map do |entry|
+              names.fetch(entry[:name].to_s) { Legion::MCP::ToolAdapter.sanitize_tool_name(entry[:name]) }
+            end
+          end
         end
         custom = Legion::Settings.dig(:mcp, :deferred_loading, :always_loaded)
         custom.is_a?(Array) ? (base | custom) : base
