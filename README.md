@@ -280,6 +280,12 @@ server = Legion::MCP.server_for(
 
 The gem provides tool-level filtering and optional audit events. Deployment-level TLS, proxy policy, token delivery, network isolation, and the trustworthiness of an externally supplied identity remain application responsibilities.
 
+Structured runner failures become MCP tool errors and failed observations. Adapters recognize
+explicit `success: false`, error markers and failure statuses, including nested `result`,
+`results` and `structuredContent` hash envelopes. Partial output and native MCP content stay
+available to the caller. Plain text, collections of records and command exit codes remain data.
+Returned SDK tool errors do not count as successful learning observations.
+
 The `mcp.audit` exchange publishes tool, client and governance events with an
 ISO 8601 `timestamp` in the JSON body. The AMQP `timestamp` property records
 publication time in integer Unix seconds.

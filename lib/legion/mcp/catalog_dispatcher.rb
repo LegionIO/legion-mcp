@@ -77,7 +77,7 @@ module Legion
             ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: true)
           else
             text = Legion::JSON.dump(result)
-            response = ::MCP::Tool::Response.new([{ type: 'text', text: text }])
+            response = ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: Legion::MCP::ToolResult.failed?(result: result))
             log.info("[mcp] catalog.tool_call.complete #{Legion::MCP::Utils.format_fields(
               tool_name: tool_name_val, runner_class: runner_class_str,
               function: function_name, result: Legion::MCP::Utils.summarize_result(response)

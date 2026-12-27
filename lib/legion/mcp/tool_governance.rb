@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/mcp/tool_names'
+require 'legion/mcp/tool_result'
 
 module Legion
   module MCP
@@ -125,7 +126,7 @@ module Legion
           principal_id: identity&.dig(:worker_id) || identity&.dig(:user_id) || 'unknown',
           action:       "mcp.#{tool_name}",
           resource:     'mcp_tool',
-          detail:       { param_keys: params&.keys, success: !result&.dig(:error) }
+          detail:       { param_keys: params&.keys, success: !Legion::MCP::ToolResult.failed?(result: result) }
         )
       end
 

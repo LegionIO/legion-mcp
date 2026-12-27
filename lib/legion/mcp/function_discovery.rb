@@ -3,6 +3,7 @@
 require 'timeout'
 
 require 'legion/logging/helper'
+require 'legion/mcp/tool_result'
 
 module Legion
   module MCP
@@ -198,7 +199,7 @@ module Legion
               { error: "function #{func_ref} not found" }
             end
           text = Legion::JSON.dump(result)
-          ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error)
+          ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error || Legion::MCP::ToolResult.failed?(result: result))
         end
       end
 

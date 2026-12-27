@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/mcp/tool_result'
+
 module Legion
   module MCP
     module Tools
@@ -60,7 +62,8 @@ module Legion
           end
 
           def text_response(data)
-            ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump(data) }])
+            error = Legion::MCP::ToolResult.failed?(result: data)
+            ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump(data) }], error: error)
           end
 
           def error_response(message)

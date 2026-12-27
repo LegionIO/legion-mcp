@@ -2,10 +2,11 @@
 
 require 'legion/mcp/tool_input_schema'
 require 'legion/mcp/tool_names'
+require 'legion/mcp/tool_result'
 
 module Legion
   module MCP
-    class ToolAdapter < ::MCP::Tool # rubocop:disable Metrics/ClassLength
+    class ToolAdapter < ::MCP::Tool
       extend Legion::Logging::Helper
 
       class << self
@@ -14,16 +15,7 @@ module Legion
         def from_legion_tool(tool_class, safe_name: sanitize_tool_name(tool_class.tool_name), **)
           log.debug("[mcp][adapter] action=from_legion_tool tool=#{safe_name}")
           adapter = build_adapter(name: safe_name, description: tool_class.description, schema: tool_class.input_schema) do |arguments|
-            result = tool_class.call(**arguments)
-            if result.is_a?(Hash) && result[:content]
-              content = result[:content].map do |c|
-                { type: c[:type] || 'text', text: c[:text] || '' }
-              end
-              ::MCP::Tool::Response.new(content, error: result[:error] || false)
-            else
-              text = result.is_a?(String) ? result : Legion::JSON.dump(result)
-              ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: result.is_a?(Hash) && result[:error])
-            end
+            result_to_response(tool_class.call(**arguments))
           rescue NameError, TypeError, ArgumentError, FrozenError
             raise
           rescue StandardError => e
@@ -101,14 +93,14 @@ module Legion
         end
 
         def result_to_response(result)
-          if result.is_a?(Hash) && result[:content]
-            content = result[:content].map { |c| { type: c[:type] || 'text', text: c[:text] || '' } }
-            ::MCP::Tool::Response.new(content, error: result[:error] || false)
-          else
-            error = result.is_a?(Hash) ? !result[:error].nil? : false
-            text = result.is_a?(String) ? result : Legion::JSON.dump(result)
-            ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error)
-          end
+          return result if result.is_a?(::MCP::Tool::Response)
+
+          error = Legion::MCP::ToolResult.failed?(result: result)
+          content = result[:content] || result['content'] if result.is_a?(Hash)
+          return ::MCP::Tool::Response.new(content, error: error) if content.is_a?(Array)
+
+          text = result.is_a?(String) ? result : Legion::JSON.dump(result)
+          ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error)
         end
 
         def build_from_metadata(entry, entry_name:)

@@ -1,5 +1,12 @@
 # legion-mcp Changelog
 
+## [0.9.13] - 2026-12-27
+
+### Fixed
+- Preserve explicit runner failures across MCP adapters, task tools, observation and audit, including nested task result envelopes.
+- Keep partial output and native MCP response content intact. Treat plain text, command exit codes and collections as returned data.
+- Record returned SDK tool errors and interrupted calls as failed observations while retaining existing request instrumentation.
+
 ## [0.9.12] - 2026-12-24
 
 ### Fixed

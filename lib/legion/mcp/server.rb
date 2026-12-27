@@ -44,6 +44,28 @@ module Legion
       @tool_registry = Concurrent::Array.new(MCP_SPECIFIC_TOOLS)
       @tool_registry_lock = Mutex.new
 
+      # The SDK's completion callback gets request metadata but no return
+      # value. Capture the outcome in the same request's instrumentation hash.
+      # Keep the original handler, including any existing tracing integration.
+      class ToolObservation
+        include Legion::Logging::Helper
+
+        def initialize(handler:, **)
+          @handler = handler
+        end
+
+        def call(data, &)
+          return @handler.call(data, &) unless data[:method] == 'tools/call'
+
+          data[:tool_returned] = false
+          result = @handler.call(data, &)
+          data[:tool_returned] = true
+          data[:error] ||= :tool_error if result.is_a?(Hash) && result[:isError]
+          result
+        end
+      end
+      private_constant :ToolObservation
+
       class << self # rubocop:disable Metrics/ClassLength
         attr_reader :current_identity, :conversation_id, :trace_id
 
@@ -163,20 +185,23 @@ module Legion
 
           duration_ms = (data[:duration].to_f * 1000).to_i
           params_keys = data[:tool_arguments].respond_to?(:keys) ? data[:tool_arguments].keys : []
-          success     = data[:error].nil?
-          request_id  = Utils.request_id_from(data[:tool_arguments])
+          error = data[:error]
+          error ||= :cancelled if data[:cancelled]
+          error ||= :incomplete if data[:tool_returned] == false
+          success = error.nil?
+          request_id = Utils.request_id_from(data[:tool_arguments])
 
           mcp_log :info, 'server.tool_call.complete',
                   request_id: request_id, tool_name: data[:tool_name],
                   success: success, duration_ms: duration_ms,
-                  params_keys: params_keys, error: data[:error]
+                  params_keys: params_keys, error: error
 
           Observer.record(
             tool_name:   data[:tool_name],
             duration_ms: duration_ms,
             success:     success,
             params_keys: params_keys,
-            error:       data[:error]
+            error:       error
           )
 
           # Pattern promotion for legion.do is handled inside DoAction itself
@@ -232,10 +257,10 @@ module Legion
         end
 
         def configure_server(server, context:)
-          if defined?(Observer)
-            ::MCP.configure do |c|
-              c.instrumentation_callback = ->(idata) { Server.wire_observer(idata) }
-            end
+          ::MCP.configure do |config|
+            handler = config.around_request
+            config.around_request = ToolObservation.new(handler: handler) unless handler.is_a?(ToolObservation)
+            config.instrumentation_callback = ->(data) { Legion::MCP::Server.wire_observer(data) }
           end
 
           discovery = install_deferred_tools_list_handler(server, identity: context[:identity])

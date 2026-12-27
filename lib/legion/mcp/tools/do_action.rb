@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'securerandom'
+require 'legion/mcp/tool_result'
 
 module Legion
   module MCP
@@ -138,7 +139,7 @@ module Legion
                     params: Utils.summarize_params(tool_params)
 
             result = tool_params.empty? ? matched.call : matched.call(**tool_params)
-            tool_success = !(result.is_a?(::MCP::Tool::Response) && result.respond_to?(:error?) && result.error?)
+            tool_success = !Legion::MCP::ToolResult.failed?(result: result)
             mcp_log :info, 'do_action.complete',
                     request_id: request_id, path: 'context_compiler',
                     matched: matched_name, success: tool_success,
