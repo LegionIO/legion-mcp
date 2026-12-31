@@ -3,6 +3,7 @@
 require 'concurrent/atomic/atomic_reference'
 require 'timeout'
 require 'legion/logging/helper'
+require 'legion/mcp/utils'
 
 module Legion
   module MCP
@@ -151,8 +152,11 @@ module Legion
       private_class_method :cache_keys
 
       def valid_vector?(vector:, dimensions: nil, **)
-        vector.is_a?(Array) && !vector.empty? && (!dimensions || dimensions == vector.length) &&
-          vector.all? { |value| value.is_a?(Numeric) && value.real? && value.finite? } && vector.any?(&:nonzero?)
+        Legion::MCP::Utils.valid_vector?(vector: vector, dimensions: dimensions)
+      end
+
+      def embed(text:, task:, **)
+        safe_embed(text, embedder, task: task)
       end
 
       def semantic_match(intent, limit: 5, **options)
@@ -175,12 +179,7 @@ module Legion
       end
 
       def cosine_similarity(vec_a, vec_b)
-        dot = vec_a.zip(vec_b).sum { |a, b| a * b }
-        mag_a = Math.sqrt(vec_a.sum { |x| x**2 })
-        mag_b = Math.sqrt(vec_b.sum { |x| x**2 })
-        return 0.0 if mag_a.zero? || mag_b.zero?
-
-        dot / (mag_a * mag_b)
+        Legion::MCP::Utils.cosine_similarity(vec_a: vec_a, vec_b: vec_b)
       end
 
       def entry(tool_name)
@@ -222,7 +221,9 @@ module Legion
 
         return embedder.call(text, task: task) if embedder.is_a?(RoutedEmbedder)
 
-        vector = embedder.call(text)
+        parameters = embedder.is_a?(Proc) ? embedder.parameters : embedder.method(:call).parameters
+        accepts_task = parameters.any? { |type, name| type == :keyrest || (%i[key keyreq].include?(type) && name == :task) }
+        vector = accepts_task ? embedder.call(text, task: task) : embedder.call(text)
         vector if valid_vector?(vector: vector)
       rescue NameError, TypeError, ArgumentError, FrozenError
         raise

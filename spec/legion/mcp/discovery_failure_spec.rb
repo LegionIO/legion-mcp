@@ -46,13 +46,12 @@ RSpec.describe Legion::MCP::FunctionDiscovery, 'discovery failure handling' do
     register('fixture.later') { calls << :last; { properties: {} } }
     expect { described_class.discover_and_register }.to raise_error { |error| expect(error).to equal(fault) }
     expect(calls).to eq(%i[first broken])
-    expect(server.tool_registry.map(&:tool_name)).to include('fixture_neighbor')
-    expect(server.tool_registry.map(&:tool_name)).not_to include('fixture_later')
+    expect(server.tool_registry.map(&:tool_name)).not_to include('fixture_neighbor', 'fixture_later')
 
     broken = false
     described_class.discover_and_register
     described_class.discover_and_register
-    expect(calls).to eq(%i[first broken broken last])
+    expect(calls).to eq(%i[first broken first broken last])
     expect(server.tool_registry.map(&:tool_name).count('fixture_reviewer')).to eq(1)
   end
 
@@ -76,8 +75,8 @@ RSpec.describe Legion::MCP::FunctionDiscovery, 'discovery failure handling' do
   it 'warns on temporary registration failures and still registers the next tool' do
     register('fixture.reviewer') { raise IOError, 'temporary failure' }
     register('fixture.neighbor') { { properties: {} } }
-    expect(described_class).to receive(:handle_exception).with(
-      an_instance_of(IOError), level: :warn, operation: 'legion.mcp.function_discovery.register_from_settings_extensions'
+    expect(Legion::MCP::CatalogDispatcher).to receive(:handle_exception).with(
+      an_instance_of(IOError), level: :warn, operation: 'legion.mcp.catalog_dispatcher.generate_tools_from_catalog'
     )
     described_class.discover_and_register
     expect(server.tool_registry.map(&:tool_name)).to include('fixture_neighbor')

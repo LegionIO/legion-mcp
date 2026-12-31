@@ -23,7 +23,9 @@ RSpec.describe Legion::MCP::Client::Pool do
 
   def register(name:)
     registry.register(name, transport: :http, url: 'https://example.test/mcp')
-    described_class.connection_for(name)
+    connection = described_class.connection_for(name)
+    allow(connection).to receive(:current_catalog?).and_return(true)
+    connection
   end
 
   def pause_remote

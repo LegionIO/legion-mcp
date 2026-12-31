@@ -6,6 +6,7 @@ AllCops:
     - 'spec/**/*'
     - 'legion-mcp.gemspec'
     - 'vendor/**/*'
+    - 'tmp/**/*'
 
 Metrics/BlockLength:
   Exclude:

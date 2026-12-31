@@ -75,8 +75,12 @@ The in-process reset in `spec/spec_helper.rb` is test isolation, not proof of re
   and property types. Deferred descriptors trim optional metadata, not schemas. Schema lookup
   returns the full tool definition with the same argument schema, not a placeholder.
 - `Legion::MCP.server` is memoized; use `Legion::MCP.reset!` when a test needs a fresh singleton.
-  Registry, settings, observer, and trace state have separate lifetimes: restore only the state
-  a test changes, and do not assume resetting the singleton resets everything else.
+
+Registry replacement builds adapters once before publication; incremental discovery preserves
+independent SDK registrations. Host boot/reload owns host discovery; MCP consumes its published
+entries. Legacy standalone fallback retains dotted generated names and explicit MCP opt-outs.
+Registry, settings, observer, and trace state have separate lifetimes: restore only the state
+a test changes, and do not assume resetting the singleton resets everything else.
 
 ## Identity, authorization, and SDK boundaries
 
@@ -145,7 +149,8 @@ inside the `Legion::` namespace.
 | Confidence >= 0.8 and guards pass | Tier 0: execute the chain and return its response |
 | 0.6 <= confidence < 0.8 | Tier 1: return pattern/reason metadata and `response: nil` |
 | Confidence < 0.6 or no matching pattern | Tier 2: return reason metadata and `response: nil` |
-| Guard rejection or Tier 0 execution exception | Escalate to Tier 1 metadata; log execution failures |
+| Returned tool failure or recoverable tool exception | Stop the chain, record a miss and return partial output as a Tier 0 error without replay |
+| Guard rejection or routing failure outside tool execution | Escalate to Tier 1 metadata; log failures |
 
 Tiers 1/2 do not automatically invoke local/fleet/cloud models. No latency or cost guarantee
 follows from these labels. Guards cover staleness (default 3600 seconds), rapid-fire requests
@@ -194,8 +199,9 @@ do not dump successful JSON/progress artifacts. Docs-only work should check exam
 verification to their owner unless explicitly assigned to run it.
 
 Work in the existing development checkout. Preserve unrelated user edits and concurrent work;
-do not reset, overwrite, or relocate them. [Gemfile](Gemfile) may resolve `legion-settings` from
-a companion checkout, so account for the dependency actually used by local development.
+do not reset, overwrite, or relocate them. [Gemfile](Gemfile) resolves published dependencies.
+CI and security use released Settings rather than an older companion checkout; verify the
+actual installed versions when qualifying a release.
 Use explicit staging filenames (`git add README.md CLAUDE.md AGENTS.md` for that exact docs scope),
 never `git add .` or `git add -A`, and never force-push. Do not stage generated lockfiles, gems,
 coverage, or tmp artifacts. Do not add personal/company identifiers. Keep changes scoped, follow

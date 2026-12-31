@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require_relative 'embedding_index'
+require 'legion/mcp/embedding_index'
 
 module Legion
   module MCP
@@ -78,7 +78,7 @@ module Legion
           summary: 'Skill management - list, describe, invoke, and cancel LLM skills.'
         },
         meta:          {
-          tools:   %w[legion.do legion.tools legion.plan_action legion.structural_index],
+          tools:   %w[legion.do legion.tools legion.plan legion.structural_index],
           summary: 'Meta-tools - natural language routing, tool discovery, planning, structural index.'
         }
       }.freeze
@@ -153,7 +153,7 @@ module Legion
         best = scored.max_by { |entry| entry[:score] }
         return nil if best[:score].zero?
 
-        matched = Server.tool_registry.find { |klass| klass.tool_name == best[:name] }
+        matched = Legion::MCP::Server.tool_registry.find { |klass| klass.tool_name == best[:name] }
         log.debug("[mcp][context_compiler] action=match_tool matched=#{matched&.tool_name} " \
                   "score=#{best[:score].round(4)}")
         matched
@@ -187,7 +187,7 @@ module Legion
       # Clears the memoized tool_index.
       def reset!
         @tool_index = nil
-        Legion::MCP::EmbeddingIndex.reset! if defined?(Legion::MCP::EmbeddingIndex)
+        Legion::MCP::EmbeddingIndex.reset!
       end
 
       def build_tool_index(tools: Legion::MCP::Server.tool_registry, **)
@@ -237,7 +237,7 @@ module Legion
       end
 
       def semantic_score_map(intent_string, index: tool_index, **)
-        return {} unless defined?(Legion::MCP::EmbeddingIndex) && Legion::MCP::EmbeddingIndex.populated?
+        return {} unless Legion::MCP::EmbeddingIndex.populated?
 
         matches = Legion::MCP::EmbeddingIndex.semantic_match(intent_string, limit: Legion::MCP::EmbeddingIndex.size)
         matches.each_with_object({}) do |result, scores|

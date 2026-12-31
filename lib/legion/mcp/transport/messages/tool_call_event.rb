@@ -1,12 +1,14 @@
 # frozen_string_literal: true
 
-require_relative 'audit_event'
+require 'legion/mcp/transport/messages/audit_event'
 
 module Legion
   module MCP
     module Transport
       module Messages
-        class ToolCallEvent < AuditEvent
+        class ToolCallEvent < Legion::MCP::Transport::Messages::AuditEvent
+          include Legion::Logging::Helper
+
           def routing_key
             @options[:routing_key] || 'mcp.audit.tool_call'
           end

@@ -5,6 +5,7 @@ require 'concurrent/utility/monotonic_time'
 require 'legion/logging/helper'
 require 'legion/mcp/tracing_context'
 require 'legion/mcp/utils'
+require 'legion/mcp/tool_result'
 require 'mcp'
 require 'securerandom'
 require 'shellwords'
@@ -18,7 +19,6 @@ module Legion
 
         attr_reader :name, :transport_type, :config
 
-        TOOL_CACHE_TTL = 300 # seconds
         Snapshot = ::Data.define(:session, :tools, :expires_at, :pending, :verifying)
         Session = Struct.new(:client, :transport, :headers, keyword_init: true)
         SDK_ERRORS = [::MCP::Client::ServerError, ::MCP::Client::RequestHandlerError,
@@ -32,11 +32,11 @@ module Legion
           @state = Concurrent::AtomicReference.new(disconnected)
         end
 
-        def connected?(**)
+        def connected?
           !@state.get.session.nil?
         end
 
-        def connect(**)
+        def connect
           current = @state.get
           return if current.session
 
@@ -46,7 +46,7 @@ module Legion
           log.info("[mcp] client.connect.complete connection=#{@name} transport=#{@transport_type}")
         end
 
-        def disconnect(**)
+        def disconnect
           log.debug("[mcp][client] action=disconnect connection=#{@name}")
           previous = @state.get_and_set(disconnected)
           session = previous.session || previous.verifying
@@ -58,6 +58,11 @@ module Legion
           return current.tools if current.pending || (!force_refresh && current.expires_at > Concurrent.monotonic_time)
 
           refresh(snapshot: current).tools
+        end
+
+        # The pool publishes only the connection's last complete immutable catalog.
+        def current_catalog?(tools:, **)
+          @state.get.tools.equal?(tools)
         end
 
         def call_tool(name:, arguments: {}, context: {}, **)
@@ -110,7 +115,7 @@ module Legion
             tools = session.client.tools.map do |tool|
               { name: tool.name, description: tool.description, input_schema: tool.input_schema }.freeze
             end.freeze
-            ready = snapshot.with(session: session, tools: tools, expires_at: Concurrent.monotonic_time + TOOL_CACHE_TTL)
+            ready = snapshot.with(session: session, tools: tools, expires_at: Concurrent.monotonic_time + Legion::Settings[:mcp][:tool_cache_ttl])
             @state.compare_and_set(pending, ready) ? ready : disconnected
           rescue *SDK_ERRORS => e
             action = snapshot.session ? 'tool listing' : 'handshake'
@@ -241,10 +246,7 @@ module Legion
           response = session.client.call_tool(name: name, arguments: arguments)
           result = response.is_a?(Hash) ? response['result'] || response : response
 
-          content = result.is_a?(Hash) ? result.fetch('content', []) : []
-          is_error = result.is_a?(Hash) ? result.fetch('isError', false) : false
-
-          { content: content, error: is_error }
+          Legion::MCP::ToolResult.remote_result(result: result)
         rescue ::MCP::Client::ServerError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.client.connection.execute_tool_call')
           { content: [{ type: 'text', text: e.message }], error: true }
@@ -257,8 +259,6 @@ module Legion
         end
 
         def emit_client_audit(event)
-          return unless defined?(Legion::MCP::Audit)
-
           context = event[:context] || {}
           result = event[:result]
           status = result.is_a?(Hash) && result[:error] ? :error : :success
@@ -277,6 +277,8 @@ module Legion
             trace_id:        context[:trace_id],
             timestamp:       Time.now.utc.iso8601
           )
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, handled: true, operation: 'mcp.client.emit_audit')
         end

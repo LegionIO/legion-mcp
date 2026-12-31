@@ -93,14 +93,7 @@ module Legion
         end
 
         def result_to_response(result)
-          return result if result.is_a?(::MCP::Tool::Response)
-
-          error = Legion::MCP::ToolResult.failed?(result: result)
-          content = result[:content] || result['content'] if result.is_a?(Hash)
-          return ::MCP::Tool::Response.new(content, error: error) if content.is_a?(Array)
-
-          text = result.is_a?(String) ? result : Legion::JSON.dump(result)
-          ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error)
+          Legion::MCP::ToolResult.response(result: result)
         end
 
         def build_from_metadata(entry, entry_name:)
@@ -115,7 +108,7 @@ module Legion
                        raise "MCP server #{server_name} not available" unless conn
 
                        conn.call_tool(name: entry[:name], arguments: args,
-                                      context: TracingContext.current)
+                                      context: Legion::MCP::TracingContext.current)
                      else
                        dispatch_tool_class(entry[:tool_class], entry[:name], args)
                      end

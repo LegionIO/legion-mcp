@@ -16,6 +16,7 @@ module Legion
           log.debug("[mcp][server_registry] action=load_from_settings count=#{settings_hash.size}")
           @mutex.synchronize do
             settings_hash.each do |name, config|
+              name = name.to_s
               @servers[name] = config.merge(registered_at: Time.now, source: :settings)
               @health[name] = { healthy: true, last_check: Time.now }
             end
@@ -23,6 +24,7 @@ module Legion
         end
 
         def register(name, **config)
+          name = name.to_s
           log.debug("[mcp][server_registry] action=register server=#{name}")
           @mutex.synchronize do
             @servers[name] = config.merge(registered_at: Time.now, source: :dynamic)
@@ -31,6 +33,7 @@ module Legion
         end
 
         def deregister(name)
+          name = name.to_s
           log.debug("[mcp][server_registry] action=deregister server=#{name}")
           @mutex.synchronize do
             @servers.delete(name)
@@ -60,6 +63,7 @@ module Legion
         end
 
         def mark_unhealthy(name, cooldown: 60)
+          name = name.to_s
           log.debug("[mcp][server_registry] action=mark_unhealthy server=#{name} cooldown=#{cooldown}")
           @mutex.synchronize do
             @health[name] = {
@@ -72,9 +76,31 @@ module Legion
         end
 
         def mark_healthy(name)
+          name = name.to_s
           log.debug("[mcp][server_registry] action=mark_healthy server=#{name}")
           @mutex.synchronize do
             @health[name] = { healthy: true, last_check: Time.now }
+          end
+        end
+
+        def register_tool(server:, tool:, **)
+          entry = {
+            name: tool[:name], description: tool[:description], input_schema: tool[:input_schema],
+            tool_class: nil, dispatch_type: :mcp_remote, extension: "mcp:#{server}", source: :mcp_remote, mcp_server: server
+          }
+          normalized = Legion::Settings::Extensions::Normalizer.normalize_tool(tool[:name], entry)
+          existing = Legion::Settings::Extensions.find_tool(tool[:name])
+          Legion::Settings::Extensions.register_tool(tool[:name], entry) unless existing&.except(:registered_at) == normalized
+          entry
+        end
+
+        def withdraw_tools(server:, except: [], **)
+          Legion::Settings::Extensions.tools.each do |entry|
+            next unless entry[:source] == :mcp_remote && entry[:extension] == "mcp:#{server}"
+            next if except.include?(entry[:name])
+            next unless Legion::Settings::Extensions.find_tool(entry[:name]) == entry
+
+            Legion::Settings::Extensions.unregister_tool(entry[:name])
           end
         end
 

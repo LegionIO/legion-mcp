@@ -131,8 +131,6 @@ module Legion
       end
 
       def emit_governance_filter(identity, before_count, after_count, blocked_count)
-        return unless defined?(Legion::MCP::Audit)
-
         Legion::MCP::Audit.emit_governance(
           event:           :tools_filtered,
           identity:        identity,
@@ -145,6 +143,8 @@ module Legion
           trace_id:        Thread.current[:legion_mcp_trace_id],
           timestamp:       Time.now.utc.iso8601
         )
+      rescue NameError, TypeError, ArgumentError, FrozenError
+        raise
       rescue StandardError => e
         handle_exception(e, level: :warn, handled: true, operation: 'mcp.governance.emit_audit')
       end

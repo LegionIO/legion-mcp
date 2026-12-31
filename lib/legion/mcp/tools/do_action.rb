@@ -35,69 +35,73 @@ module Legion
         class << self
           include Legion::Logging::Helper
 
-          def call(intent:, params: {}, context: {}) # rubocop:disable Metrics/CyclomaticComplexity
-            request_id = Utils.request_id_from(context, params) || "mcp_#{SecureRandom.hex(6)}"
+          def call(intent:, params: {}, context: {})
+            request_id = Legion::MCP::Utils.request_id_from(context, params) || "mcp_#{SecureRandom.hex(6)}"
             normalized_context = symbolize_hash(context).merge(request_id: request_id)
             tool_params = params.transform_keys(&:to_sym)
 
-            mcp_log :info, 'do_action.start',
-                    request_id: request_id, intent: Utils.summarize_text(intent),
-                    params: Utils.summarize_params(tool_params),
-                    context_keys: normalized_context.keys.map(&:to_s)
+            log.info("[mcp] do_action.start #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, intent: Legion::MCP::Utils.summarize_text(intent),
+              params: Legion::MCP::Utils.summarize_params(tool_params),
+              context_keys: normalized_context.keys.map(&:to_s)
+            )}")
 
             tier_result = try_tier0(intent, tool_params, normalized_context, request_id: request_id)
             log_tier_result(request_id, tier_result)
 
-            case tier_result&.dig(:tier)
-            when 0
-              return handle_tier0(tier_result, request_id)
-            when 1
-              response = handle_tier1(intent, tier_result, request_id)
-              return response if response
-            when 2
-              response = handle_tier2(intent, request_id)
-              return response if response
-            end
-
-            fallback_context_compiler(intent, tool_params, request_id)
+            response = tier_response(intent: intent, result: tier_result, request_id: request_id)
+            response || fallback_context_compiler(intent, tool_params, request_id)
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'legion.mcp.tools.do_action.call')
-            mcp_log :warn, 'do_action.failed',
-                    request_id: defined?(request_id) ? request_id : nil,
-                    matched:    defined?(matched_name) ? matched_name : nil,
-                    error:      e.message
+            log.warn("[mcp] do_action.failed #{Legion::MCP::Utils.format_fields(
+              request_id: defined?(request_id) ? request_id : nil,
+              matched:    defined?(matched_name) ? matched_name : nil,
+              error:      e.message
+            )}")
             record_feedback(intent, matched_name, success: false) if defined?(matched_name)
             error_response("Failed: #{e.message}")
           end
 
           private
 
-          def mcp_log(level, event, **fields)
-            log.public_send(level, "[mcp] #{event} #{Utils.format_fields(fields)}")
+          def tier_response(intent:, result:, request_id:, **)
+            case result&.dig(:tier)
+            when 0 then handle_tier0(result, request_id)
+            when 1 then handle_tier1(intent, result, request_id)
+            when 2 then handle_tier2(intent, request_id)
+            end
           end
 
           def log_tier_result(request_id, tier_result)
             if tier_result
-              mcp_log :info, 'do_action.tier_result',
-                      request_id: request_id, tier: tier_result[:tier],
-                      reason: tier_result[:reason],
-                      confidence: tier_result[:pattern_confidence] || tier_result.dig(:pattern, :confidence),
-                      tool_chain: Array(tier_result.dig(:pattern, :tool_chain))
+              log.info("[mcp] do_action.tier_result #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, tier: tier_result[:tier],
+                reason: tier_result[:reason],
+                confidence: tier_result[:pattern_confidence] || tier_result.dig(:pattern, :confidence),
+                tool_chain: Array(tier_result.dig(:pattern, :tool_chain))
+              )}")
             else
-              mcp_log :info, 'do_action.tier_result',
-                      request_id: request_id, tier: 'none', reason: 'tier router unavailable'
+              log.info("[mcp] do_action.tier_result #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, tier: 'none', reason: 'tier router unavailable'
+              )}")
             end
           end
 
           def handle_tier0(tier_result, request_id)
-            response = text_response(tier_result[:response].merge(
-                                       _meta: { tier: 0, latency_ms: tier_result[:latency_ms],
-                                                confidence: tier_result[:pattern_confidence] }
-                                     ))
-            mcp_log :info, 'do_action.complete',
-                    request_id: request_id, path: 'tier0',
-                    result: Utils.summarize_result(response),
-                    matched: Array(tier_result.dig(:pattern, :tool_chain))
+            result = tier_result[:response]
+            if result.is_a?(Hash)
+              metadata = result.fetch(:_meta) { result.fetch('_meta', {}) }
+              result = result.merge(_meta: metadata.merge(tier: 0, latency_ms: tier_result[:latency_ms],
+                                                          confidence: tier_result[:pattern_confidence]))
+            end
+            response = Legion::MCP::ToolResult.response(result: result, error: tier_result[:success] == false)
+            log.info("[mcp] do_action.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, path: 'tier0',
+              result: Legion::MCP::Utils.summarize_result(response),
+              matched: Array(tier_result.dig(:pattern, :tool_chain))
+            )}")
             response
           end
 
@@ -107,10 +111,11 @@ module Legion
 
             response = text_response({ result: llm_result,
                                        _meta:  { tier: 1, pattern_hint: tier_result[:pattern][:intent_text] } })
-            mcp_log :info, 'do_action.complete',
-                    request_id: request_id, path: 'tier1',
-                    matched: Array(tier_result.dig(:pattern, :tool_chain)),
-                    result: Utils.summarize_result(response)
+            log.info("[mcp] do_action.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, path: 'tier1',
+              matched: Array(tier_result.dig(:pattern, :tool_chain)),
+              result: Legion::MCP::Utils.summarize_result(response)
+            )}")
             response
           end
 
@@ -119,39 +124,54 @@ module Legion
             return nil unless llm_result
 
             response = text_response({ result: llm_result, _meta: { tier: 2 } })
-            mcp_log :info, 'do_action.complete',
-                    request_id: request_id, path: 'tier2',
-                    result: Utils.summarize_result(response)
+            log.info("[mcp] do_action.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, path: 'tier2',
+              result: Legion::MCP::Utils.summarize_result(response)
+            )}")
             response
           end
 
           def fallback_context_compiler(intent, tool_params, request_id)
-            matched = ContextCompiler.match_tool(intent)
+            matched = Legion::MCP::ContextCompiler.match_tool(intent)
             if matched.nil?
-              mcp_log :warn, 'do_action.no_match',
-                      request_id: request_id, intent: Utils.summarize_text(intent)
+              log.warn("[mcp] do_action.no_match #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, intent: Legion::MCP::Utils.summarize_text(intent)
+              )}")
               return error_response("No matching tool found for intent: #{intent}")
             end
 
             matched_name = matched.respond_to?(:tool_name) ? matched.tool_name : matched.to_s
-            mcp_log :info, 'do_action.match',
-                    request_id: request_id, matched_tool: matched_name,
-                    params: Utils.summarize_params(tool_params)
+            log.info("[mcp] do_action.match #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, matched_tool: matched_name,
+              params: Legion::MCP::Utils.summarize_params(tool_params)
+            )}")
 
+            missing = missing_parameters(tool: matched, params: tool_params)
+            unless missing.empty?
+              record_feedback(intent, matched_name, success: false)
+              return error_response("Missing required parameters: #{missing.join(', ')}")
+            end
             result = tool_params.empty? ? matched.call : matched.call(**tool_params)
             tool_success = !Legion::MCP::ToolResult.failed?(result: result)
-            mcp_log :info, 'do_action.complete',
-                    request_id: request_id, path: 'context_compiler',
-                    matched: matched_name, success: tool_success,
-                    result: Utils.summarize_result(result)
+            log.info("[mcp] do_action.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, path: 'context_compiler',
+              matched: matched_name, success: tool_success,
+              result: Legion::MCP::Utils.summarize_result(result)
+            )}")
 
             record_feedback(intent, matched_name, success: tool_success)
             result
           end
 
-          def record_feedback(intent, tool_name, success:)
-            return unless defined?(Legion::MCP::Observer)
+          def missing_parameters(tool:, params:, **)
+            return [] unless tool.is_a?(Class) && tool <= ::MCP::Tool
 
+            schema = tool.input_schema.to_h
+            required = schema[:required] || schema['required'] || []
+            required.reject { |name| params.key?(name.to_sym) || params.key?(name.to_s) }
+          end
+
+          def record_feedback(intent, tool_name, success:)
             Legion::MCP::Observer.record_intent_with_result(
               intent:    intent,
               tool_name: tool_name,
@@ -163,53 +183,67 @@ module Legion
             return nil unless defined?(Legion::LLM) && Legion::LLM.started?
 
             hint = "Known pattern: #{pattern[:intent_text]}. Tools: #{Array(pattern[:tool_chain]).join(', ')}. "
-            mcp_log :info, 'do_action.tier1.start',
-                    request_id: request_id, pattern: pattern[:intent_text],
-                    tool_chain: Array(pattern[:tool_chain])
+            log.info("[mcp] do_action.tier1.start #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, pattern: pattern[:intent_text],
+              tool_chain: Array(pattern[:tool_chain])
+            )}")
             result = Legion::LLM.ask(
               "#{hint}User intent: #{intent}",
               caller: { extension: 'legion-mcp', tool: 'do_action', tier: 1, request_id: request_id }
             )
-            mcp_log :info, 'do_action.tier1.complete',
-                    request_id: request_id, result: Utils.summarize_result(result)
+            log.info("[mcp] do_action.tier1.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, result: Legion::MCP::Utils.summarize_result(result)
+            )}")
             result
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'legion.mcp.tools.do_action.try_tier1')
-            mcp_log :debug, 'do_action.tier1.failed', request_id: request_id, error: e.message
+            handle_exception(e, level: :warn, operation: 'legion.mcp.tools.do_action.try_tier1')
+            log.debug("[mcp] do_action.tier1.failed #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, error: e.message
+            )}")
             nil
           end
 
           def try_tier2(intent, request_id: nil)
             return nil unless defined?(Legion::LLM) && Legion::LLM.started?
 
-            catalog = ContextCompiler.respond_to?(:compressed_catalog) ? ContextCompiler.compressed_catalog : []
+            catalog = Legion::MCP::ContextCompiler.compressed_catalog
             context_str = catalog.any? ? "Available tools: #{Legion::JSON.dump(catalog)}. " : ''
-            mcp_log :info, 'do_action.tier2.start',
-                    request_id: request_id, catalog: Utils.summarize_array(catalog)
+            log.info("[mcp] do_action.tier2.start #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, catalog: Legion::MCP::Utils.summarize_array(catalog)
+            )}")
             result = Legion::LLM.ask(
               "#{context_str}User intent: #{intent}",
               caller: { extension: 'legion-mcp', tool: 'do_action', tier: 2, request_id: request_id }
             )
-            mcp_log :info, 'do_action.tier2.complete',
-                    request_id: request_id, result: Utils.summarize_result(result)
+            log.info("[mcp] do_action.tier2.complete #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, result: Legion::MCP::Utils.summarize_result(result)
+            )}")
             result
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'legion.mcp.tools.do_action.try_tier2')
-            mcp_log :debug, 'do_action.tier2.failed', request_id: request_id, error: e.message
+            handle_exception(e, level: :warn, operation: 'legion.mcp.tools.do_action.try_tier2')
+            log.debug("[mcp] do_action.tier2.failed #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, error: e.message
+            )}")
             nil
           end
 
           def try_tier0(intent, params, context, request_id: nil)
-            return nil unless defined?(Legion::MCP::TierRouter)
-
             Legion::MCP::TierRouter.route(
               intent:  intent,
               params:  params.transform_keys(&:to_sym),
               context: symbolize_hash(context).merge(request_id: request_id)
             )
+          rescue NameError, TypeError, ArgumentError, FrozenError
+            raise
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'legion.mcp.tools.do_action.try_tier0')
-            mcp_log :debug, 'do_action.tier0.failed', request_id: request_id, error: e.message
+            handle_exception(e, level: :warn, operation: 'legion.mcp.tools.do_action.try_tier0')
+            log.debug("[mcp] do_action.tier0.failed #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, error: e.message
+            )}")
             nil
           end
 

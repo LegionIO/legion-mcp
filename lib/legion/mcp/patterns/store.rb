@@ -15,42 +15,41 @@ module Legion
 
         module_function
 
-        def mcp_log(level, event, **fields)
-          log.public_send(level, "[mcp] #{event} #{Utils.format_fields(fields)}")
-        end
-
         def store(pattern = nil, request_id: nil, **attrs)
           pattern = (pattern || {}).merge(attrs)
           hash = pattern[:intent_hash]
           mutex.synchronize { patterns_l0[hash] = pattern.dup }
           persist_l1(hash, pattern)
           persist_l2(hash, pattern)
-          mcp_log :info, 'pattern.store',
-                  request_id: request_id, intent_hash: hash&.[](0, 12),
-                  intent: pattern[:intent_text],
-                  confidence: pattern[:confidence]&.round(3),
-                  tool_chain: Array(pattern[:tool_chain])
+          log.info("[mcp] pattern.store #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, intent_hash: hash&.[](0, 12),
+            intent: pattern[:intent_text],
+            confidence: pattern[:confidence]&.round(3),
+            tool_chain: Array(pattern[:tool_chain])
+          )}")
         end
 
         def lookup(intent_hash, request_id: nil) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
           result = mutex.synchronize { patterns_l0[intent_hash]&.dup }
           if result
-            mcp_log :info, 'pattern.lookup',
-                    request_id: request_id, source: :l0,
-                    intent_hash: intent_hash&.[](0, 12),
-                    confidence: result[:confidence]&.round(3),
-                    tool_chain: Array(result[:tool_chain])
+            log.info("[mcp] pattern.lookup #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, source: :l0,
+              intent_hash: intent_hash&.[](0, 12),
+              confidence: result[:confidence]&.round(3),
+              tool_chain: Array(result[:tool_chain])
+            )}")
             return result
           end
 
           result = lookup_l1(intent_hash)
           if result
             mutex.synchronize { patterns_l0[intent_hash] = result }
-            mcp_log :info, 'pattern.lookup',
-                    request_id: request_id, source: :l1,
-                    intent_hash: intent_hash&.[](0, 12),
-                    confidence: result[:confidence]&.round(3),
-                    tool_chain: Array(result[:tool_chain])
+            log.info("[mcp] pattern.lookup #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, source: :l1,
+              intent_hash: intent_hash&.[](0, 12),
+              confidence: result[:confidence]&.round(3),
+              tool_chain: Array(result[:tool_chain])
+            )}")
             return result.dup
           end
 
@@ -58,16 +57,18 @@ module Legion
           if result
             mutex.synchronize { patterns_l0[intent_hash] = result }
             persist_l1(intent_hash, result)
-            mcp_log :info, 'pattern.lookup',
-                    request_id: request_id, source: :l2,
-                    intent_hash: intent_hash&.[](0, 12),
-                    confidence: result[:confidence]&.round(3),
-                    tool_chain: Array(result[:tool_chain])
+            log.info("[mcp] pattern.lookup #{Legion::MCP::Utils.format_fields(
+              request_id: request_id, source: :l2,
+              intent_hash: intent_hash&.[](0, 12),
+              confidence: result[:confidence]&.round(3),
+              tool_chain: Array(result[:tool_chain])
+            )}")
             return result.dup
           end
 
-          mcp_log :info, 'pattern.lookup',
-                  request_id: request_id, source: :miss, intent_hash: intent_hash&.[](0, 12)
+          log.info("[mcp] pattern.lookup #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, source: :miss, intent_hash: intent_hash&.[](0, 12)
+          )}")
 
           nil
         end
@@ -90,10 +91,11 @@ module Legion
             end
           end
 
-          mcp_log :info, 'pattern.semantic_lookup',
-                  request_id: request_id, matched: !best_hash.nil?,
-                  best_score: best_score.round(4), threshold: threshold,
-                  intent_hash: best_hash&.[](0, 12)
+          log.info("[mcp] pattern.semantic_lookup #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, matched: !best_hash.nil?,
+            best_score: best_score.round(4), threshold: threshold,
+            intent_hash: best_hash&.[](0, 12)
+          )}")
           best_hash ? lookup(best_hash, request_id: request_id) : nil
         end
 
@@ -109,10 +111,11 @@ module Legion
           end
           sync_to_persistence(intent_hash)
           pattern = mutex.synchronize { patterns_l0[intent_hash]&.dup }
-          mcp_log :info, 'pattern.hit',
-                  request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                  confidence: pattern&.dig(:confidence)&.round(3),
-                  hit_count: pattern&.dig(:hit_count)
+          log.info("[mcp] pattern.hit #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+            confidence: pattern&.dig(:confidence)&.round(3),
+            hit_count: pattern&.dig(:hit_count)
+          )}")
         end
 
         def record_miss(intent_hash, request_id: nil)
@@ -125,10 +128,11 @@ module Legion
           end
           sync_to_persistence(intent_hash)
           pattern = mutex.synchronize { patterns_l0[intent_hash]&.dup }
-          mcp_log :info, 'pattern.miss',
-                  request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                  confidence: pattern&.dig(:confidence)&.round(3),
-                  miss_count: pattern&.dig(:miss_count)
+          log.info("[mcp] pattern.miss #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+            confidence: pattern&.dig(:confidence)&.round(3),
+            miss_count: pattern&.dig(:miss_count)
+          )}")
         end
 
         def promote_candidate(intent_hash:, tool_chain:, intent_text:, intent_vector: nil, candidate_key: nil, request_id: nil) # rubocop:disable Metrics/ParameterLists
@@ -148,9 +152,10 @@ module Legion
           store(pattern, request_id: request_id)
           buf_key = candidate_key || intent_hash
           candidates_mutex.synchronize { candidates_buffer.delete(buf_key) }
-          mcp_log :info, 'pattern.promoted',
-                  request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                  intent: intent_text, tool_chain: Array(tool_chain)
+          log.info("[mcp] pattern.promoted #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+            intent: intent_text, tool_chain: Array(tool_chain)
+          )}")
           pattern
         end
 
@@ -162,18 +167,20 @@ module Legion
             entry[:count] += 1
 
             if entry[:count] == 1
-              mcp_log :info, 'pattern.candidate.recorded',
-                      request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                      intent: intent_text, tool_chain: Array(tool_chain),
-                      count: entry[:count], threshold: threshold
+              log.info("[mcp] pattern.candidate.recorded #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+                intent: intent_text, tool_chain: Array(tool_chain),
+                count: entry[:count], threshold: threshold
+              )}")
             end
 
             if entry[:count] >= threshold && !pattern_exists?(intent_hash)
               candidates_buffer.delete(buf_key)
-              mcp_log :info, 'pattern.candidate.threshold_met',
-                      request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                      intent: intent_text, tool_chain: Array(tool_chain),
-                      count: entry[:count], threshold: threshold
+              log.info("[mcp] pattern.candidate.threshold_met #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+                intent: intent_text, tool_chain: Array(tool_chain),
+                count: entry[:count], threshold: threshold
+              )}")
               return { promote: true, intent_hash: intent_hash, tool_chain: tool_chain,
                        intent_text: intent_text }
             end
@@ -235,9 +242,10 @@ module Legion
                 pattern[:response_template] = template if pattern
               end
               sync_to_persistence(intent_hash)
-              mcp_log :info, 'pattern.template.learned',
-                      request_id: request_id, intent_hash: intent_hash&.[](0, 12),
-                      template: Utils.summarize_text(template)
+              log.info("[mcp] pattern.template.learned #{Legion::MCP::Utils.format_fields(
+                request_id: request_id, intent_hash: intent_hash&.[](0, 12),
+                template: Legion::MCP::Utils.summarize_text(template)
+              )}")
             end
           end
         end
@@ -272,7 +280,11 @@ module Legion
             persist_l1(pattern[:intent_hash], pattern)
             loaded += 1
           end
-          mcp_log :info, 'pattern.hydrate.complete', source: :l2, loaded: loaded
+          log.info("[mcp] pattern.hydrate.complete #{Legion::MCP::Utils.format_fields(
+            source: :l2, loaded: loaded
+          )}")
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.hydrate_from_l2')
           nil
@@ -291,14 +303,7 @@ module Legion
         end
 
         def cosine_similarity(vec_a, vec_b)
-          return 0.0 if vec_a.nil? || vec_b.nil? || vec_a.empty? || vec_b.empty?
-
-          dot = vec_a.zip(vec_b).sum { |a, b| a * b }
-          mag_a = Math.sqrt(vec_a.sum { |x| x**2 })
-          mag_b = Math.sqrt(vec_b.sum { |x| x**2 })
-          return 0.0 if mag_a.zero? || mag_b.zero?
-
-          dot / (mag_a * mag_b)
+          Legion::MCP::Utils.cosine_similarity(vec_a: vec_a, vec_b: vec_b)
         end
 
         # --- L1: Cache (optional) ---
@@ -307,6 +312,8 @@ module Legion
           return unless defined?(Legion::Cache) && Legion::Cache.respond_to?(:connected?) && Legion::Cache.connected?
 
           Legion::Cache.set("tbi:pattern:#{intent_hash}", Legion::JSON.dump(pattern), 3600)
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.persist_l1')
           nil
@@ -316,6 +323,8 @@ module Legion
           return unless defined?(Legion::Cache) && Legion::Cache.respond_to?(:connected?) && Legion::Cache.connected?
 
           Legion::Cache.delete("tbi:pattern:#{intent_hash}")
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.evict_l1')
           nil
@@ -326,6 +335,8 @@ module Legion
 
           raw = Legion::Cache.get("tbi:pattern:#{intent_hash}")
           raw ? Legion::JSON.load(raw) : nil
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.lookup_l1')
           nil
@@ -343,6 +354,8 @@ module Legion
           else
             table.insert(data)
           end
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.persist_l2')
           nil
@@ -354,6 +367,8 @@ module Legion
           table = ensure_local_table
           row = table.where(intent_hash: intent_hash).first
           row ? deserialize_pattern(row) : nil
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.lookup_l2')
           nil
@@ -372,6 +387,8 @@ module Legion
 
           table = ensure_local_table
           table.where(intent_hash: intent_hash).delete
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.pattern_store.archive_l2')
           nil

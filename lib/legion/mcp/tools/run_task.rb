@@ -45,6 +45,8 @@ module Legion
             )
 
             text_response(result)
+          rescue NoMethodError, TypeError, ArgumentError, FrozenError
+            raise
           rescue NameError => e
             handle_exception(e, level: :warn, operation: 'legion.mcp.tools.run_task.call')
             error_response("Runner not found: #{e.message}")
@@ -62,8 +64,7 @@ module Legion
           end
 
           def text_response(data)
-            error = Legion::MCP::ToolResult.failed?(result: data)
-            ::MCP::Tool::Response.new([{ type: 'text', text: Legion::JSON.dump(data) }], error: error)
+            Legion::MCP::ToolResult.response(result: data)
           end
 
           def error_response(message)

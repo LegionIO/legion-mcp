@@ -1,25 +1,25 @@
 # frozen_string_literal: true
 
-require_relative 'observer'
-require_relative 'tracing_context'
-require_relative 'utils'
-require_relative 'usage_filter'
-require_relative 'tools_loader'
-require_relative 'tool_adapter'
-require_relative 'context_compiler'
-require_relative 'embedding_index'
-require_relative 'cold_start'
-require_relative 'gap_detector'
-require_relative 'function_discovery'
-require_relative 'self_generate'
-require_relative 'structural_index'
-require_relative 'state_tracker'
-require_relative 'tool_quality'
-require_relative 'deferred_registry'
-require_relative 'catalog_dispatcher'
-require_relative 'dynamic_injector'
-require_relative 'resources/runner_catalog'
-require_relative 'resources/extension_info'
+require 'legion/mcp/observer'
+require 'legion/mcp/tracing_context'
+require 'legion/mcp/utils'
+require 'legion/mcp/usage_filter'
+require 'legion/mcp/tools_loader'
+require 'legion/mcp/tool_adapter'
+require 'legion/mcp/context_compiler'
+require 'legion/mcp/embedding_index'
+require 'legion/mcp/cold_start'
+require 'legion/mcp/gap_detector'
+require 'legion/mcp/function_discovery'
+require 'legion/mcp/self_generate'
+require 'legion/mcp/structural_index'
+require 'legion/mcp/state_tracker'
+require 'legion/mcp/tool_quality'
+require 'legion/mcp/deferred_registry'
+require 'legion/mcp/catalog_dispatcher'
+require 'legion/mcp/dynamic_injector'
+require 'legion/mcp/resources/runner_catalog'
+require 'legion/mcp/resources/extension_info'
 
 module Legion
   module MCP
@@ -29,16 +29,16 @@ module Legion
       # MCP-specific tools not owned by any extension.
       # All extension-owned tools are discovered via Legion::Settings::Extensions.
       MCP_SPECIFIC_TOOLS = [
-        Tools::PlanAction,
-        Tools::DiscoverTools,
-        Tools::StructuralIndexTool,
-        Tools::ToolAudit,
-        Tools::StateDiff,
-        Tools::SearchSessions,
-        Tools::SkillList,
-        Tools::SkillDescribe,
-        Tools::SkillInvoke,
-        Tools::SkillCancel
+        Legion::MCP::Tools::PlanAction,
+        Legion::MCP::Tools::DiscoverTools,
+        Legion::MCP::Tools::StructuralIndexTool,
+        Legion::MCP::Tools::ToolAudit,
+        Legion::MCP::Tools::StateDiff,
+        Legion::MCP::Tools::SearchSessions,
+        Legion::MCP::Tools::SkillList,
+        Legion::MCP::Tools::SkillDescribe,
+        Legion::MCP::Tools::SkillInvoke,
+        Legion::MCP::Tools::SkillCancel
       ].freeze
 
       @tool_registry = Concurrent::Array.new(MCP_SPECIFIC_TOOLS)
@@ -75,14 +75,26 @@ module Legion
           @tool_registry.reject { |tool| retired_host_tool?(tool: tool) }.freeze
         end
 
-        def rebuild_tool_registry
-          log.debug("[mcp][server] action=rebuild_tool_registry mcp_specific=#{MCP_SPECIFIC_TOOLS.size}")
+        def rebuild_tool_registry(tools: [], **)
+          # Schema callbacks run before publication; a failed build retains the old snapshot.
+          adapters = Legion::MCP::CatalogDispatcher.generate_tools_from_catalog(builtins: MCP_SPECIFIC_TOOLS)
+          replacement = (MCP_SPECIFIC_TOOLS + tools + adapters).uniq(&:tool_name)
           @tool_registry_lock.synchronize do
-            @tool_registry = Concurrent::Array.new(MCP_SPECIFIC_TOOLS)
-            load_extension_tools
+            @tool_registry = Concurrent::Array.new(replacement)
             reset_caches!
           end
-          log.debug("[mcp][server] action=rebuild_tool_registry.complete registry_size=#{tool_registry.size}")
+        end
+
+        def register_tools(tools:, **)
+          @tool_registry_lock.synchronize do
+            replacement = @tool_registry.to_h { |tool| [tool.tool_name, tool] }
+            tools.each do |tool|
+              previous = replacement[tool.tool_name]
+              replacement[tool.tool_name] = tool unless previous && !retired_host_tool?(tool: previous)
+            end
+            @tool_registry = Concurrent::Array.new(replacement.values)
+            reset_caches!
+          end
         end
 
         def register_tool(tool_class)
@@ -96,8 +108,9 @@ module Legion
               @tool_registry << tool_class
             end
             reset_caches!
-            mcp_log :info, 'server.tool.registered',
-                    tool_name: tool_class.tool_name, registry_size: @tool_registry.size
+            log.info("[mcp] server.tool.registered #{Legion::MCP::Utils.format_fields(
+              tool_name: tool_class.tool_name, registry_size: @tool_registry.size
+            )}")
           end
         end
 
@@ -105,25 +118,25 @@ module Legion
           @tool_registry_lock.synchronize do
             @tool_registry.reject! { |tc| tc.tool_name == tool_name }
             reset_caches!
-            mcp_log :info, 'server.tool.unregistered',
-                    tool_name: tool_name, registry_size: @tool_registry.size
+            log.info("[mcp] server.tool.unregistered #{Legion::MCP::Utils.format_fields(
+              tool_name: tool_name, registry_size: @tool_registry.size
+            )}")
           end
         end
 
         def reset_caches!
-          ContextCompiler.reset! if defined?(ContextCompiler)
-          EmbeddingIndex.reset! if defined?(EmbeddingIndex) && EmbeddingIndex.respond_to?(:reset!)
+          Legion::MCP::ContextCompiler.reset!
         end
 
         def build(identity: nil, warm_embeddings: true, **)
           identity = identity&.dup&.freeze
           context = {
             identity:        identity,
-            conversation_id: TracingContext.generate_conversation_id,
-            trace_id:        TracingContext.generate_trace_id
+            conversation_id: Legion::MCP::TracingContext.generate_conversation_id,
+            trace_id:        Legion::MCP::TracingContext.generate_trace_id
           }.freeze
           prepare_build(context: context)
-          tools = ToolGovernance.filter_tools(tool_registry.dup, identity)
+          tools = Legion::MCP::ToolGovernance.filter_tools(tool_registry.dup, identity)
 
           server = ::MCP::Server.new(
             name:               'legion',
@@ -131,17 +144,18 @@ module Legion
             instructions:       instructions,
             tools:              tools,
             server_context:     context,
-            resources:          Resources::ExtensionInfo.static_resources,
-            resource_templates: Resources::ExtensionInfo.resource_templates
+            resources:          Legion::MCP::Resources::ExtensionInfo.static_resources,
+            resource_templates: Legion::MCP::Resources::ExtensionInfo.resource_templates
           )
 
           configure_server(server, context: context)
           populate_embedding_index if warm_embeddings
 
-          mcp_log :info, 'server.build.complete',
-                  identity: Utils.summarize_identity(identity),
-                  tool_count: tools.size, registry_size: tool_registry.size,
-                  resource_count: server.resources.size
+          log.info("[mcp] server.build.complete #{Legion::MCP::Utils.format_fields(
+            identity: Legion::MCP::Utils.summarize_identity(identity),
+            tool_count: tools.size, registry_size: tool_registry.size,
+            resource_count: server.resources.size
+          )}")
           server
         end
 
@@ -177,7 +191,9 @@ module Legion
           index = Legion::MCP::EmbeddingIndex.build_from_tool_data(embedder: embedder) do
             Legion::MCP::ContextCompiler.build_tool_index.values
           end
-          mcp_log :info, 'server.embedding_index.populated', tool_count: index.size
+          log.info("[mcp] server.embedding_index.populated #{Legion::MCP::Utils.format_fields(
+            tool_count: index.size
+          )}")
         end
 
         def wire_observer(data)
@@ -189,14 +205,15 @@ module Legion
           error ||= :cancelled if data[:cancelled]
           error ||= :incomplete if data[:tool_returned] == false
           success = error.nil?
-          request_id = Utils.request_id_from(data[:tool_arguments])
+          request_id = Legion::MCP::Utils.request_id_from(data[:tool_arguments])
 
-          mcp_log :info, 'server.tool_call.complete',
-                  request_id: request_id, tool_name: data[:tool_name],
-                  success: success, duration_ms: duration_ms,
-                  params_keys: params_keys, error: error
+          log.info("[mcp] server.tool_call.complete #{Legion::MCP::Utils.format_fields(
+            request_id: request_id, tool_name: data[:tool_name],
+            success: success, duration_ms: duration_ms,
+            params_keys: params_keys, error: error
+          )}")
 
-          Observer.record(
+          Legion::MCP::Observer.record(
             tool_name:   data[:tool_name],
             duration_ms: duration_ms,
             success:     success,
@@ -217,7 +234,7 @@ module Legion
           }
           observer_args[:request_id] = request_id if request_id
 
-          Observer.record_intent_with_result(**observer_args)
+          Legion::MCP::Observer.record_intent_with_result(**observer_args)
         end
 
         def build_filtered_tool_list(keywords: [], identity: @current_identity)
@@ -228,7 +245,7 @@ module Legion
           result = ranked.filter_map { |name| by_name[name] }
           log.debug("[mcp][server] action=build_filtered_tool_list tools_before=#{registry.size} " \
                     "governed=#{governed.size} tools_after=#{result.size} " \
-                    "identity=#{Utils.summarize_identity(identity)} keywords=#{keywords.size}")
+                    "identity=#{Legion::MCP::Utils.summarize_identity(identity)} keywords=#{keywords.size}")
           result
         end
 
@@ -243,17 +260,18 @@ module Legion
         end
 
         def prepare_build(context:)
-          run_function_discovery
-          rebuild_tool_registry
+          discovered = Legion::MCP::FunctionDiscovery.discover_sources
+          rebuild_tool_registry(tools: discovered)
           @current_identity = context[:identity]
           @conversation_id = context[:conversation_id]
           @trace_id = context[:trace_id]
 
-          mcp_log :info, 'server.build.start',
-                  identity:        Utils.summarize_identity(context[:identity]),
-                  registry_size:   tool_registry.size,
-                  governance:      ToolGovernance.governance_enabled?,
-                  conversation_id: context[:conversation_id]
+          log.info("[mcp] server.build.start #{Legion::MCP::Utils.format_fields(
+            identity:        Legion::MCP::Utils.summarize_identity(context[:identity]),
+            registry_size:   tool_registry.size,
+            governance:      Legion::MCP::ToolGovernance.governance_enabled?,
+            conversation_id: context[:conversation_id]
+          )}")
         end
 
         def configure_server(server, context:)
@@ -267,28 +285,16 @@ module Legion
           install_tracing_tool_call_handler(server, context: context, discovery: discovery)
           register_mcp_tools_in_settings_extensions
 
-          Patterns::Store.hydrate_from_l2 if defined?(Patterns::Store)
-          ColdStart.load_community_patterns if defined?(ColdStart)
+          Legion::MCP::Patterns::Store.hydrate_from_l2
+          Legion::MCP::ColdStart.load_community_patterns
 
-          Resources::RunnerCatalog.register(server)
-          Resources::ExtensionInfo.register_read_handler(server)
+          Legion::MCP::Resources::RunnerCatalog.register(server)
+          Legion::MCP::Resources::ExtensionInfo.register_read_handler(server)
 
           hydrate_override_confidence
         end
 
-        def mcp_log(level, event, **fields)
-          log.public_send(level, "[mcp] #{event} #{Utils.format_fields(fields)}")
-        end
-
-        def load_extension_tools
-          available = settings_extensions_available?
-          log.debug("[mcp][server] action=load_extension_tools settings_extensions_available=#{available}")
-          load_tools_from_settings_extensions if available
-        end
-
         def register_mcp_tools_in_settings_extensions
-          return unless Legion::Settings::Extensions.respond_to?(:register_tool)
-
           log.debug("[mcp][server] action=register_mcp_tools_in_settings_extensions count=#{MCP_SPECIFIC_TOOLS.size}")
           MCP_SPECIFIC_TOOLS.each do |tool_class|
             Legion::Settings::Extensions.register_tool(tool_class.tool_name, {
@@ -303,33 +309,6 @@ module Legion
           end
         end
 
-        def settings_extensions_available?
-          Legion::Settings::Extensions.respond_to?(:tools) &&
-            Legion::Settings::Extensions.tools.any?
-        end
-
-        def load_tools_from_settings_extensions
-          entries = Legion::Settings::Extensions.tools
-          log.debug("[mcp][server] action=load_tools_from_settings_extensions entries=#{entries.size}")
-          loaded = 0
-          Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: MCP_SPECIFIC_TOOLS) do |tool_entry, sanitized_name|
-            next if @tool_registry.any? { |tc| tc.tool_name == sanitized_name }
-
-            adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: sanitized_name)
-            if adapter
-              @tool_registry << adapter
-              loaded += 1
-            end
-          end
-          log.debug("[mcp][server] action=load_tools_from_settings_extensions.complete loaded=#{loaded}")
-        end
-
-        def run_function_discovery
-          log.debug('[mcp][server] action=run_function_discovery')
-          FunctionDiscovery.reset_discovery!
-          FunctionDiscovery.discover_and_register
-        end
-
         def hydrate_override_confidence
           return unless defined?(Legion::LLM::OverrideConfidence)
           return unless Legion::LLM::OverrideConfidence.respond_to?(:hydrate_from_l2)
@@ -339,11 +318,19 @@ module Legion
           Legion::LLM::OverrideConfidence.hydrate_from_apollo if Legion::LLM::OverrideConfidence.respond_to?(:hydrate_from_apollo)
         end
 
+        def scoped_tools(scope:, identity:, **)
+          active = tool_registry.to_h { |tool| [tool.tool_name, tool] }
+          granted = scope.call.values.select do |tool|
+            current_registration?(original: tool, active: active[tool.tool_name])
+          end
+          Legion::MCP::ToolGovernance.filter_tools(granted, identity)
+        end
+
         def install_deferred_tools_list_handler(server, identity:, scope: nil, **)
           original = server.tools
           available = lambda do
             if scope
-              Legion::MCP::ToolGovernance.filter_tools(scope.call.values & tool_registry, identity)
+              scoped_tools(scope: scope, identity: identity)
             else
               build_filtered_tool_list(identity: identity).select do |tool|
                 current_registration?(original: original[tool.tool_name], active: tool)
@@ -361,7 +348,9 @@ module Legion
 
           handlers[::MCP::Methods::TOOLS_LIST] = lambda { |_request|
             tool_list = Legion::MCP::DeferredRegistry.build_tools_list(available.call)
-            mcp_log :info, 'server.tools.list', total: tool_list.size
+            log.info("[mcp] server.tools.list #{Legion::MCP::Utils.format_fields(
+              total: tool_list.size
+            )}")
             { tools: tool_list }
           }
           discovery
@@ -378,7 +367,7 @@ module Legion
           return false unless tool.respond_to?(:legion_tool_entry)
 
           entry = tool.legion_tool_entry
-          return false unless entry[:source] == :tools_discovery
+          return false unless %i[tools_discovery mcp_remote].include?(entry[:source])
           return true unless Legion::Settings::Extensions.find_tool(entry[:name]) == entry
 
           entry[:name] != tool.tool_name && Legion::Settings::Extensions.find_tool(tool.tool_name)&.fetch(:name) == tool.tool_name
@@ -400,7 +389,10 @@ module Legion
             return false if retired_host_tool?(tool: tool)
             return false unless current_registration?(original: tool, active: active)
           end
-          return false if scope && (!scope.call[name].equal?(tool) || !tool_registry.include?(tool))
+          if scope
+            active = tool_registry.find { |entry| entry.tool_name == name }
+            return false unless scope.call[name].equal?(tool) && current_registration?(original: tool, active: active)
+          end
 
           Legion::MCP::ToolGovernance.filter_tools([tool], context[:identity]).any?
         end
@@ -460,8 +452,6 @@ module Legion
         end
 
         def emit_server_audit(context:, params:, result:, request_id:, exchange_id:, tool_call_id:, duration_ms:) # rubocop:disable Metrics/ParameterLists
-          return unless defined?(Legion::MCP::Audit)
-
           tool_name = params&.dig(:name)
           status = result.is_a?(Hash) && result[:isError] ? :error : :success
 
@@ -471,8 +461,8 @@ module Legion
             exchange_id:     exchange_id,
             tool_call_id:    tool_call_id,
             tool_name:       tool_name,
-            arguments:       Utils.summarize_params(params&.dig(:arguments)),
-            result:          Utils.summarize_result(result),
+            arguments:       Legion::MCP::Utils.summarize_params(params&.dig(:arguments)),
+            result:          Legion::MCP::Utils.summarize_result(result),
             status:          status,
             duration_ms:     duration_ms,
             caller:          context[:identity],
@@ -480,6 +470,8 @@ module Legion
             trace_id:        context[:trace_id],
             timestamp:       Time.now.utc.iso8601
           )
+        rescue NameError, TypeError, ArgumentError, FrozenError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, handled: true, operation: 'mcp.server.emit_audit')
         end

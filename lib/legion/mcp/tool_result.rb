@@ -16,6 +16,51 @@ module Legion
 
       module_function
 
+      # Preserve native SDK content, structure and metadata at every tool boundary.
+      def response(result:, error: false, **)
+        return result if result.is_a?(::MCP::Tool::Response)
+
+        options = response_options(result: result, error: error)
+        if result.is_a?(Hash)
+          content = result.fetch(:content) { result['content'] }
+          return ::MCP::Tool::Response.new(content, **options) if content.is_a?(Array)
+          return ::MCP::Tool::Response.new(**options) if options.key?(:structured_content)
+        end
+        text = result.is_a?(String) ? result : Legion::JSON.dump(serializable(result: result))
+        ::MCP::Tool::Response.new([{ type: 'text', text: text }], **options)
+      end
+
+      def response_options(result:, error:, **)
+        options = { error: error || failed?(result: result) }
+        return options unless result.is_a?(Hash)
+
+        { structuredContent: :structured_content, _meta: :meta }.each do |key, option|
+          options[option] = result.fetch(key) { result[key.to_s] } if result.key?(key) || result.key?(key.to_s)
+        end
+        options
+      end
+      private_class_method :response_options
+
+      # Preserve the historical Connection hash consumed by LLM dispatch and audit.
+      def remote_result(result:, **)
+        payload = { content: [], error: Legion::MCP::ToolResult.failed?(result: result) }
+        if result.is_a?(Hash)
+          payload[:content] = result.fetch(:content) { result.fetch('content', []) }
+          %i[structuredContent _meta].each do |key|
+            payload[key] = result.fetch(key) { result[key.to_s] } if result.key?(key) || result.key?(key.to_s)
+          end
+        end
+        payload
+      end
+
+      def serializable(result:, **)
+        return result.to_h if result.is_a?(::MCP::Tool::Response)
+        return result.map { |entry| serializable(result: entry) } if result.is_a?(Array)
+
+        result
+      end
+      private_class_method :serializable
+
       def failed?(result:, **)
         return result.error? if result.is_a?(::MCP::Tool::Response)
         return false unless result.is_a?(Hash)

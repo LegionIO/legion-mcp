@@ -4,7 +4,7 @@
 
 This gem is a **core Legion library**, not a LEX extension. It does not provide a general-purpose LLM host, an HTTP deployment platform, or a complete authentication/authorization deployment by itself.
 
-- **Source version:** 0.9.7
+- **Source version:** 0.9.14
 - **Ruby:** >= 3.4
 - **License:** Apache-2.0
 - **Source:** [LegionIO/legion-mcp](https://github.com/LegionIO/legion-mcp)
@@ -14,7 +14,7 @@ This gem is a **core Legion library**, not a LEX extension. It does not provide 
 Add the gem to the application bundle:
 
 ```ruby
-gem 'legion-mcp', '~> 0.9', '>= 0.9.7'
+gem 'legion-mcp', '~> 0.9', '>= 0.9.14'
 ```
 
 Then install:
@@ -90,6 +90,11 @@ a provider name after a refresh. For SDK roles and jobs, use the native
 name returned by `tools/list`. A separately registered underscore name
 belongs to its own handler and keeps its own grants.
 
+Registry rebuilds construct adapters once and publish a complete replacement. Recoverable
+schema I/O failures are logged and skipped while neighboring tools remain available;
+programming errors abort publication and preserve the prior registry. An unchanged
+registration keeps its existing scoped grant across a rebuild.
+
 Host discovery owns its runner registrations. Removing or replacing a
 registration withdraws it from existing sessions immediately. Incremental
 discovery retains unrelated SDK tools and unchanged grants. Open a new
@@ -113,6 +118,15 @@ owner before updating a grant. A changed registration requires a fresh
 session. Listing or renaming a tool never registers an additional runner.
 For names that change, a stricter legacy risk tier still applies until you
 set an explicit tier for the new name. A lower legacy tier grants no extra access.
+
+A LegionIO host owns runner enumeration, exposure and tool synthesis during its boot
+and reload lifecycle. MCP consumes those published Settings entries. The companion
+[LegionIO #265](https://github.com/LegionIO/LegionIO/pull/265) corrects host-generated
+runner failure classification before serialization; older host-generated text cannot
+be reclassified by MCP. Standalone MCP needs no LegionIO host. It serves built-ins and
+published Settings entries, with a legacy runner fallback when extension objects are
+supplied without host discovery. That fallback respects explicit runner/extension
+`mcp_tools?` choices and function exposure; `remote_invocable?` controls a separate surface.
 
 Every MCP tool descriptor has an `inputSchema`. Deferred descriptors may omit optional metadata, but they do not omit the schema or required arguments.
 
@@ -250,7 +264,10 @@ Legion::Settings.validate!
 
 The full self-generation payload also contains tiering, validation, approval, hot-registration, corroboration, runner/extension output, and GitHub settings in `Legion::MCP::Settings.codegen`. Self-generation is disabled by default. Enabling it publishes detected gaps to the Legion transport when that integration is present; it does not itself generate, validate, bundle, or merge code synchronously in an MCP request.
 
-The global `tool_cache_ttl`, `connect_timeout`, and `call_timeout` keys are declared defaults, but the current federation wrapper does not read them. `Client::Connection` currently uses its fixed 300-second tool-cache constant; do not rely on those global keys to change transport behavior.
+`tool_cache_ttl` controls the remote tool catalog lifetime in seconds (default 300),
+measured with monotonic time. Changes apply when the next complete catalog is published.
+The declared `connect_timeout` and `call_timeout` defaults are not yet applied by this
+wrapper; configure timeouts at the selected transport boundary.
 
 ## Authentication and governance boundaries
 
@@ -284,7 +301,9 @@ Structured runner failures become MCP tool errors and failed observations. Adapt
 explicit `success: false`, error markers and failure statuses, including nested `result`,
 `results` and `structuredContent` hash envelopes. Partial output and native MCP content stay
 available to the caller. Plain text, collections of records and command exit codes remain data.
-Returned SDK tool errors do not count as successful learning observations.
+Returned SDK tool errors do not count as successful learning observations. Native SDK responses,
+`structuredContent` and `_meta` survive the loaded, discovered, catalog, task and remote
+boundaries. Ordinary text remains opaque.
 
 The `mcp.audit` exchange publishes tool, client and governance events with an
 ISO 8601 `timestamp` in the JSON body. The AMQP `timestamp` property records
@@ -350,7 +369,11 @@ remote entries as `:mcp_remote`. With registered servers, the first listing and
 the first read after cache expiry run synchronously. During a refresh, concurrent
 readers get the last complete list, or an empty list
 if the first listing is still in progress. A pool reset detaches old connections
-before closing them. Shutdown and deregistration withdraw the registration first.
+before closing them. Shutdown and deregistration withdraw owned catalog entries before
+closing transports. A successful refresh removes withdrawn tools; a failed refresh
+retains the last complete catalog. Repeated unchanged listings preserve registration
+identity. Symbol and string server identifiers address the same server. A response
+from a retired connection or older catalog cannot republish its entries.
 
 If a tool call overlaps another operation on a connected HTTP client, the call uses
 a temporary session with its own trace headers. A busy stdio connection raises
@@ -361,7 +384,7 @@ reader. Verify your selected transport with the remote service before deployment
 
 `Legion::MCP::TierRouter.route` is a local confidence gate over stored tool chains. It is not an automatic local/cloud LLM router:
 
-- **Tier 0** (`confidence >= 0.8`): after context guards pass, execute the cached tool chain locally and return its response.
+- **Tier 0** (`confidence >= 0.8`): after context guards pass, execute the cached tool chain locally and return its response. A returned failure or recoverable tool exception stops the chain, records a miss and returns the partial result with `success: false`; `legion.do` returns a tool error without replaying completed work.
 - **Tier 1** (`0.6 <= confidence < 0.8`, or a guard fails): return pattern metadata with `response: nil` and a reason for escalation.
 - **Tier 2** (no matching pattern or `confidence < 0.6`): return `response: nil` with a reason.
 

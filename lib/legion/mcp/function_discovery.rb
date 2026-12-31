@@ -15,59 +15,68 @@ module Legion
       def discover_and_register
         return if @discovery_fired
 
+        tools = discover_sources
+        register_from_settings_extensions(tools: tools)
         @discovery_fired = true
-        log.debug('[mcp][discovery] action=discover_and_register')
-
-        # Prefer centralized registry when available and populated
-        if settings_extensions_available?
-          log.debug('[mcp][discovery] action=discover_and_register source=settings_extensions')
-          register_from_settings_extensions
-          return
-        end
-
-        if defined?(Legion::Tools::Discovery) && Legion::Tools::Discovery.respond_to?(:discover_and_register)
-          log.debug('[mcp][discovery] action=discover_and_register source=tools_discovery')
-          Legion::Tools::Discovery.discover_and_register
-          return
-        end
-
-        discover_extensions if defined?(Legion::Extensions)
       rescue StandardError, NotImplementedError
-        # An aborted pass must not suppress discovery after the source is repaired.
         @discovery_fired = false
         raise
       end
 
-      def discover_extensions
-        extensions =
-          if Legion::Extensions.respond_to?(:extensions)
-            Legion::Extensions.extensions || []
-          else
-            Legion::Extensions.instance_variable_get(:@extensions) || []
-          end
-        extensions.each do |ext|
-          next unless ext.respond_to?(:runner_modules)
+      # Hosts publish their own metadata. Standalone classes retain their protocol names.
+      def discover_sources
+        # Host boot/reload owns discovery. SDK sessions consume its published rows.
+        return [] if defined?(Legion::Tools::Discovery) || !defined?(Legion::Extensions)
 
-          ext.runner_modules.each { |runner_mod| build_tools_from_runner(runner_mod) }
+        discover_extensions
+      end
+
+      def discover_extensions
+        extensions = if Legion::Extensions.respond_to?(:extensions)
+                       Legion::Extensions.extensions || []
+                     else
+                       Legion::Extensions.instance_variable_get(:@extensions) || []
+                     end
+        extensions.flat_map do |ext|
+          next [] unless ext.respond_to?(:runner_modules)
+
+          ext.runner_modules.flat_map do |runner|
+            mcp_tools_enabled?(extension: ext, runner: runner) ? tools_from_runner(runner_module: runner) : []
+          end
         rescue IOError, SystemCallError, Timeout::Error => e
           handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.discover_and_register')
+          []
         end
       end
       private_class_method :discover_extensions
+
+      def mcp_tools_enabled?(extension:, runner:, **)
+        value = if runner.respond_to?(:mcp_tools?)
+                  runner.mcp_tools?
+                elsif extension.respond_to?(:mcp_tools?)
+                  extension.mcp_tools?
+                end
+        value != false
+      end
 
       def reset_discovery!
         @discovery_fired = false
       end
 
       def build_tools_from_runner(runner_module)
-        return unless runner_module.respond_to?(:settings) && runner_module.settings.is_a?(Hash)
+        tools = tools_from_runner(runner_module: runner_module)
+        Legion::MCP::Server.register_tools(tools: tools)
+      end
+
+      def tools_from_runner(runner_module:, **)
+        return [] if runner_module.respond_to?(:mcp_tools?) && runner_module.mcp_tools? == false
+        return [] unless runner_module.respond_to?(:settings) && runner_module.settings.is_a?(Hash)
 
         functions = runner_module.settings[:functions]
-        return if functions.nil? || functions.empty?
+        return [] if functions.nil? || functions.empty?
 
-        log.debug("[mcp][discovery] action=build_tools_from_runner runner=#{runner_module} functions=#{functions.size}")
         opts = runner_expose_opts(runner_module)
-        functions.each { |func_name, meta| register_function(runner_module, func_name, meta, opts) }
+        functions.filter_map { |name, meta| tool_for_function(runner_module, name, meta, opts) }
       end
 
       def runner_expose_opts(_runner_module)
@@ -76,6 +85,11 @@ module Legion
       end
 
       def register_function(runner_module, func_name, meta, opts)
+        tool = tool_for_function(runner_module, func_name, meta, opts)
+        Legion::MCP::Server.register_tool(tool) if tool
+      end
+
+      def tool_for_function(runner_module, func_name, meta, opts)
         defn = definition_for(runner_module, func_name)
         exposed = resolve_exposed(defn, meta, opts)
         unless exposed
@@ -90,7 +104,7 @@ module Legion
         end
 
         log.debug("[mcp][discovery] action=register_function func=#{func_name} runner=#{runner_module}")
-        Server.register_tool(build_tool_class(build_tool_opts(runner_module, func_name, meta, opts, defn)))
+        build_tool_class(build_tool_opts(runner_module, func_name, meta, opts, defn))
       end
 
       def resolve_exposed(defn, meta, opts)
@@ -198,31 +212,18 @@ module Legion
               error = true
               { error: "function #{func_ref} not found" }
             end
-          text = Legion::JSON.dump(result)
-          ::MCP::Tool::Response.new([{ type: 'text', text: text }], error: error || Legion::MCP::ToolResult.failed?(result: result))
+          Legion::MCP::ToolResult.response(result: result, error: error)
         end
       end
 
-      # Returns true when Settings::Extensions is defined and has tools registered.
       def settings_extensions_available?
-        Legion::Settings::Extensions.respond_to?(:tools) &&
-          Legion::Settings::Extensions.tools.any?
+        Legion::Settings::Extensions.tools.any?
       end
 
-      # Registers tools from the centralized Settings::Extensions registry.
-      # Each tool entry is adapted into an MCP tool class via ToolAdapter.
-      def register_from_settings_extensions
-        entries = Legion::Settings::Extensions.tools
-        log.debug("[mcp][discovery] action=register_from_settings_extensions entries=#{entries.size}")
-        registered = Legion::MCP::Server.tool_registry.to_h { |tool| [tool.tool_name, true] }
-        Legion::MCP::ToolNames.each_sdk_entry(entries: entries, builtins: Legion::MCP::Server::MCP_SPECIFIC_TOOLS) do |tool_entry, name|
-          next if registered.include?(name)
-
-          adapter = Legion::MCP::ToolAdapter.registry_tool(entry: tool_entry, name: name)
-          Legion::MCP::Server.register_tool(adapter) if adapter
-        rescue IOError, SystemCallError, Timeout::Error => e
-          handle_exception(e, level: :warn, operation: 'legion.mcp.function_discovery.register_from_settings_extensions')
-        end
+      # Direct discovery preserves independently registered SDK tools.
+      def register_from_settings_extensions(tools: [], **)
+        adapters = Legion::MCP::CatalogDispatcher.generate_tools_from_catalog(builtins: Legion::MCP::Server::MCP_SPECIFIC_TOOLS)
+        Legion::MCP::Server.register_tools(tools: tools + adapters)
       end
     end
   end

@@ -1,10 +1,14 @@
 # frozen_string_literal: true
 
+require 'legion/logging/helper'
+
 module Legion
   module MCP
     module Transport
       module Messages
         class AuditEvent < Legion::Transport::Message
+          include Legion::Logging::Helper
+
           def initialize(**options)
             # Transport reserves :timestamp for the integer AMQP publish time.
             # The ISO 8601 value belongs to the event in the JSON body.
@@ -19,7 +23,7 @@ module Legion
           end
 
           def exchange
-            Exchanges::Audit
+            Legion::MCP::Transport::Exchanges::Audit
           end
 
           def type

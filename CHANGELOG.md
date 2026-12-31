@@ -1,5 +1,17 @@
 # legion-mcp Changelog
 
+## [0.9.14] - 2026-12-31
+
+### Fixed
+- Build registry adapters once and publish complete snapshots. Preserve unchanged scoped grants and keep host discovery separate from standalone fallback.
+- Reconcile remote catalogs by owner, retain unchanged registrations, normalize server identifiers and reject retired catalog responses. Apply the configured tool-cache lifetime.
+- Preserve native and structured MCP content and metadata through task, discovery, remote and cached-chain boundaries. Record failed chains as misses and retain partial output without replaying work.
+- Share task-aware embedding validation, finite vector comparison and intent normalization. Invalidate embedding snapshots once and preserve programming errors.
+- Align plan-tool references, native lifecycle signatures, audit constant paths and logging with framework contracts.
+
+### Changed
+- Qualify CI and security with published dependencies, including released Settings 1.4.11, instead of an older companion checkout.
+
 ## [0.9.13] - 2026-12-27
 
 ### Fixed

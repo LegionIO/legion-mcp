@@ -52,9 +52,8 @@ module Legion
         log.debug("[mcp][observer] action=record_intent_with_result tool=#{tool_name} success=#{success}")
         record_intent(intent, tool_name)
         return unless success
-        return unless defined?(Legion::MCP::Patterns::Store)
 
-        normalized  = intent.to_s.strip.downcase.gsub(/\s+/, ' ')
+        normalized  = Legion::MCP::Utils.normalize_intent(text: intent)
         intent_hash = Digest::SHA256.hexdigest(normalized)
         candidate_key = Digest::SHA256.hexdigest("#{normalized}:#{tool_name}")
 
@@ -165,12 +164,7 @@ module Legion
       end
 
       def try_embed(text)
-        return nil unless defined?(Legion::MCP::EmbeddingIndex)
-
-        Legion::MCP::EmbeddingIndex.embedder&.call(text)
-      rescue StandardError => e
-        handle_exception(e, level: :debug, operation: 'legion.mcp.observer.try_embed')
-        nil
+        Legion::MCP::EmbeddingIndex.embed(text: text, task: :document)
       end
     end
   end

@@ -65,6 +65,9 @@ RSpec.describe Legion::MCP::Client::Connection do
           reply[:result] = { tools: [{ name: 'ping', description: 'Local fixture', inputSchema: { type: 'object' } }] }
         when 'tools/call'
           reply[:result] = { content: [{ type: 'text', text: request.dig(:params, :name) }] }
+          if request.dig(:params, :name) == 'failed'
+            reply[:result].merge!(structuredContent: { success: false }, _meta: { trace: 'fixture' })
+          end
         else
           raise 'Unexpected SDK operation'
         end
@@ -78,10 +81,14 @@ RSpec.describe Legion::MCP::Client::Connection do
       expect(connection.tools).to contain_exactly(hash_including(name: 'ping', description: 'Local fixture'))
       expect(connection.tools.first[:input_schema]).to eq('type' => 'object')
       expect(connection.call_tool(name: 'ping')).to eq(content: [{ 'type' => 'text', 'text' => 'ping' }], error: false)
+      failed = connection.call_tool(name: 'failed')
+      expect(failed).to include(content: [{ 'type' => 'text', 'text' => 'failed' }], error: true,
+                                structuredContent: { 'success' => false }, _meta: { 'trace' => 'fixture' })
+      expect(Legion::MCP::ToolResult.response(result: failed).to_h).to include(isError: true, structuredContent: { 'success' => false })
       connection.disconnect
       peer.value
     end
-    expect(methods.reject { |event| event == 'server/discover' }).to eq(%w[initialize notifications/initialized tools/list tools/call])
+    expect(methods.reject { |event| event == 'server/discover' }).to eq(%w[initialize notifications/initialized tools/list tools/call tools/call])
     expect(input).to be_closed
     expect(output).to be_closed
     expect(connection).not_to be_connected
@@ -276,7 +283,7 @@ RSpec.describe Legion::MCP::Client::Connection do
     end
 
     it 'serves even an expired snapshot during refresh and never blocks or duplicates the listing' do
-      stub_const('Legion::MCP::Client::Connection::TOOL_CACHE_TTL', 0)
+      Legion::Settings[:mcp][:tool_cache_ttl] = 0
       saved = connection.tools
       entered = Queue.new
       release = Queue.new

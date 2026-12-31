@@ -9,19 +9,14 @@ module Legion
 
       def boot
         log.debug('[mcp][client] action=boot')
-        servers = begin
-          Legion::Settings.dig(:mcp, :servers)
-        rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'legion.mcp.client.boot')
-          nil
-        end
+        servers = Legion::Settings.dig(:mcp, :servers)
         return unless servers.is_a?(Hash) && servers.any?
 
-        ServerRegistry.load_from_settings(servers)
+        Legion::MCP::Client::ServerRegistry.load_from_settings(servers)
         log.info("MCP Client: #{servers.length} servers registered")
       end
 
-      def shutdown(**)
+      def shutdown
         log.debug('[mcp][client] action=shutdown')
         Legion::MCP::Client::ServerRegistry.reset!
         Legion::MCP::Client::Pool.reset!
@@ -29,19 +24,19 @@ module Legion
 
       def register(name, **config)
         log.debug("[mcp][client] action=register server=#{name}")
-        ServerRegistry.register(name, **config)
+        Legion::MCP::Client::Pool.register(name, **config)
       end
 
       def deregister(name, **)
         log.debug("[mcp][client] action=deregister server=#{name}")
         removed = Legion::MCP::Client::ServerRegistry.deregister(name)
-        Legion::MCP::Client::Pool.reset!
+        Legion::MCP::Client::Pool.deregister(name)
         removed
       end
     end
   end
 end
 
-require_relative 'client/server_registry'
-require_relative 'client/connection'
-require_relative 'client/pool'
+require 'legion/mcp/client/server_registry'
+require 'legion/mcp/client/connection'
+require 'legion/mcp/client/pool'
