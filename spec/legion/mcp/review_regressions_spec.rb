@@ -14,19 +14,21 @@ RSpec.describe 'MCP review boundary regressions' do
     config = ::MCP.configuration
     prior_wrapper = config.around_request
     prior_callback = config.instrumentation_callback
-    catalog.instance_variable_set(:@tool_store, Legion::Settings::Extensions::Store.new)
-    server.instance_variable_set(:@tool_registry, Concurrent::Array.new(server::MCP_SPECIFIC_TOOLS))
-    Legion::MCP::FunctionDiscovery.reset_discovery!
-    Legion::MCP::Patterns::Store.reset!
-    example.run
-  ensure
-    server.instance_variable_set(:@tool_registry, prior_registry)
-    catalog.instance_variable_set(:@tool_store, prior_store)
-    Legion::MCP::EmbeddingIndex.instance_variable_get(:@snapshot).set(prior_embedding)
-    Legion::MCP::FunctionDiscovery.reset_discovery!
-    Legion::MCP::Patterns::Store.reset!
-    config.around_request = prior_wrapper
-    config.instrumentation_callback = prior_callback
+    begin
+      catalog.instance_variable_set(:@tool_store, Legion::Settings::Extensions::Store.new)
+      server.instance_variable_set(:@tool_registry, Concurrent::Array.new(server::MCP_SPECIFIC_TOOLS))
+      Legion::MCP::FunctionDiscovery.reset_discovery!
+      Legion::MCP::Patterns::Store.reset!
+      example.run
+    ensure
+      server.instance_variable_set(:@tool_registry, prior_registry)
+      catalog.instance_variable_set(:@tool_store, prior_store)
+      Legion::MCP::EmbeddingIndex.instance_variable_get(:@snapshot).set(prior_embedding)
+      Legion::MCP::FunctionDiscovery.reset_discovery!
+      Legion::MCP::Patterns::Store.reset!
+      config.around_request = prior_wrapper
+      config.instrumentation_callback = prior_callback
+    end
   end
 
   def handler(name:, &action)

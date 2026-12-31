@@ -133,14 +133,14 @@ RSpec.describe 'Remote MCP catalog ownership' do
 
   it 'uses a configured nondefault TTL against controlled monotonic time' do
     connection = register
-    clock = 100.0
-    allow(Concurrent).to receive(:monotonic_time) { clock }
+    clock = { now: 100.0 }
+    allow(Concurrent).to receive(:monotonic_time) { clock[:now] }
     Legion::Settings[:mcp][:tool_cache_ttl] = 17
     first = connection.tools
-    clock = 116.0
+    clock[:now] = 116.0
     expect(connection.tools).to equal(first)
     expect(sdk).to have_received(:tools).once
-    clock = 117.0
+    clock[:now] = 117.0
     expect(connection.tools).not_to equal(first)
     expect(sdk).to have_received(:tools).twice
   end
@@ -153,6 +153,8 @@ RSpec.describe 'Remote MCP catalog ownership' do
     end
   end
   it 'rejects an older cached catalog paused before a newer empty catalog is published' do
+    old = nil
+    release = nil
     register
     pool.all_tools
     entered = Queue.new
@@ -172,11 +174,14 @@ RSpec.describe 'Remote MCP catalog ownership' do
     expect(join(old)).to eq([])
     expect(catalog.find_tool('remote.read')).to be_nil
   ensure
-    release << true if old&.alive?
+    release << true if release && old&.alive?
     old&.join(5)
   end
 
   it 'serializes reset with publication and withdraws ownership before slow disconnect' do
+    publication = nil
+    reset = nil
+    release = nil
     register
     entered = Queue.new
     release = Queue.new
@@ -199,12 +204,14 @@ RSpec.describe 'Remote MCP catalog ownership' do
     join(reset)
     expect(catalog.find_tool('remote.read')).to be_nil
   ensure
-    release << true if publication&.alive?
+    release << true if release && publication&.alive?
     publication&.join(5)
     reset&.join(5)
   end
 
   it 'publishes replacement configuration before waiting on the retired transport' do
+    worker = nil
+    release = nil
     register
     pool.all_tools
     entered = Queue.new
@@ -225,11 +232,13 @@ RSpec.describe 'Remote MCP catalog ownership' do
     release << true
     join(worker)
   ensure
-    release << true if worker&.alive?
+    release << true if release && worker&.alive?
     worker&.join(5)
   end
 
   it 'does not mark a named replacement unhealthy after an old connection fails late' do
+    worker = nil
+    release = nil
     old = register
     entered = Queue.new
     release = Queue.new
@@ -248,7 +257,7 @@ RSpec.describe 'Remote MCP catalog ownership' do
     expect(registry.healthy_servers).to have_key('sample')
     expect(pool.all_tools).not_to be_empty
   ensure
-    release << true if worker&.alive?
+    release << true if release && worker&.alive?
     worker&.join(5)
   end
 end
