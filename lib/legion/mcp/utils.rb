@@ -1,11 +1,36 @@
 # frozen_string_literal: true
 
+require 'legion/logging/helper'
+
 module Legion
   module MCP
     # Lightweight summarization and formatting helpers extracted from
-    # LoggingSupport.  These are pure functions — no logger dependency.
+    # LoggingSupport, plus shared intent normalization and vector math.
     module Utils
+      extend Legion::Logging::Helper
+
       module_function
+
+      def normalize_intent(text:, **)
+        text.to_s.strip.downcase.gsub(/\s+/, ' ')
+      end
+
+      def valid_vector?(vector:, dimensions: nil, **)
+        vector.is_a?(Array) && !vector.empty? && (!dimensions || dimensions == vector.length) &&
+          vector.all? { |value| value.is_a?(Numeric) && value.real? && value.finite? } && vector.any?(&:nonzero?)
+      end
+
+      def cosine_similarity(vec_a:, vec_b:, **)
+        return 0.0 unless valid_vector?(vector: vec_a) && valid_vector?(vector: vec_b, dimensions: vec_a.length)
+
+        # Scale before squaring so large finite components cannot overflow the score.
+        a_scale = vec_a.map(&:abs).max
+        b_scale = vec_b.map(&:abs).max
+        a = vec_a.map { |value| value.fdiv(a_scale) }
+        b = vec_b.map { |value| value.fdiv(b_scale) }
+        score = a.zip(b).sum { |left, right| left * right } / Math.sqrt(a.sum { |value| value**2 } * b.sum { |value| value**2 })
+        score.finite? ? score.clamp(-1.0, 1.0) : 0.0
+      end
 
       def request_id_from(*sources)
         sources.compact.each do |source|

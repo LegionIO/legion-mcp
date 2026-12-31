@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'legion/mcp/tool_names'
+require 'legion/mcp/tool_result'
+
 module Legion
   module MCP
     module ToolGovernance
@@ -53,11 +56,33 @@ module Legion
         # exposed to low-tier identities (safe-by-default).
         fallback_tiers = DEFAULT_TOOL_TIERS.merge(custom_tiers)
         result = tools.select do |tool|
-          tool_tier = definition_tier(tool) || fallback_tiers[tool_name(tool)] || :medium
+          tool_tier = definition_tier(tool) || registered_tier(tool: tool, tiers: fallback_tiers)
           (RISK_TIER_ORDER[tool_tier] || 0) <= tier_value
         end
         log.debug("[mcp][governance] action=filter_by_risk_tier.complete tools_out=#{result.size}")
         result
+      end
+
+      # A former truncated name may refer to more than one registration.
+      # Keep restrictive settings until an operator assigns an exact new tier.
+      def registered_tier(tool:, tiers:, **)
+        name = tool_name(tool)
+        return tiers[name] || :medium unless tool.respond_to?(:legion_tool_entry)
+
+        explicit = mapped_tier(name: name, tiers: tiers)
+        return explicit if explicit
+
+        previous = Legion::MCP::ToolNames.previous_name(name: tool.legion_tool_entry[:name])
+        prior = mapped_tier(name: previous, tiers: tiers)
+        RISK_TIER_ORDER.fetch(prior, 0) > RISK_TIER_ORDER.fetch(:medium) ? prior : :medium
+      end
+
+      def mapped_tier(name:, tiers:, **)
+        value = tiers[name] || tiers[name.to_sym]
+        return unless value
+
+        tier = value.to_s.downcase.to_sym
+        tier if RISK_TIER_ORDER.key?(tier)
       end
 
       def filter_by_role(tools, role)
@@ -101,13 +126,11 @@ module Legion
           principal_id: identity&.dig(:worker_id) || identity&.dig(:user_id) || 'unknown',
           action:       "mcp.#{tool_name}",
           resource:     'mcp_tool',
-          detail:       { param_keys: params&.keys, success: !result&.dig(:error) }
+          detail:       { param_keys: params&.keys, success: !Legion::MCP::ToolResult.failed?(result: result) }
         )
       end
 
       def emit_governance_filter(identity, before_count, after_count, blocked_count)
-        return unless defined?(Legion::MCP::Audit)
-
         Legion::MCP::Audit.emit_governance(
           event:           :tools_filtered,
           identity:        identity,
@@ -120,6 +143,8 @@ module Legion
           trace_id:        Thread.current[:legion_mcp_trace_id],
           timestamp:       Time.now.utc.iso8601
         )
+      rescue NameError, TypeError, ArgumentError, FrozenError
+        raise
       rescue StandardError => e
         handle_exception(e, level: :warn, handled: true, operation: 'mcp.governance.emit_audit')
       end

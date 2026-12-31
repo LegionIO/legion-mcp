@@ -1,5 +1,67 @@
 # legion-mcp Changelog
 
+## [0.9.14] - 2026-12-31
+
+### Fixed
+- Build registry adapters once and publish complete snapshots. Preserve unchanged scoped grants and keep host discovery separate from standalone fallback.
+- Reconcile remote catalogs by owner, retain unchanged registrations, normalize server identifiers and reject retired catalog responses. Apply the configured tool-cache lifetime.
+- Preserve native and structured MCP content and metadata through task, discovery, remote and cached-chain boundaries. Record failed chains as misses and retain partial output without replaying work.
+- Share task-aware embedding validation, finite vector comparison and intent normalization. Invalidate embedding snapshots once and preserve programming errors.
+- Align plan-tool references, native lifecycle signatures, audit constant paths and logging with framework contracts.
+
+### Changed
+- Qualify CI and security with published dependencies, including released Settings 1.4.11, instead of an older companion checkout.
+
+## [0.9.13] - 2026-12-27
+
+### Fixed
+- Preserve explicit runner failures across MCP adapters, task tools, observation and audit, including nested task result envelopes.
+- Keep partial output and native MCP response content intact. Treat plain text, command exit codes and collections as returned data.
+- Record returned SDK tool errors and interrupted calls as failed observations while retaining existing request instrumentation.
+
+## [0.9.12] - 2026-12-24
+
+### Fixed
+- Surface programming errors during discovery and registration. Allow another discovery pass after a failed callback and warn on temporary I/O failures.
+- Preserve programming errors from session availability callbacks. Report recoverable tool failures through the original logger and return the MCP tool error.
+- Choose positional or keyword arguments before calling an instance tool. Preserve legacy options hashes and avoid invoking the tool twice after an internal argument error.
+
+## [0.9.11] - 2026-12-24
+
+### Fixed
+- Limit discovery summaries, category lookups, intent matches and schemas to this session's available tools. Keep the existing SDK context and category structure.
+- Withdraw host-discovered tools from retained MCP sessions as soon as the host removes or replaces the registration. Keep unrelated grants and manual SDK tools during incremental discovery.
+
+## [0.9.10] - 2026-12-24
+
+### Fixed
+- Keep the ten native MCP tools under their dotted protocol names on every SDK build. Preserve model-facing names, independent registrations and their explicit aliases.
+
+## [0.9.9] - 2026-12-24
+
+### Fixed
+- Keep distinct MCP tool names when registrations share a long prefix. Existing short names take priority. Use the names returned by `tools/list` for scoped grants and review explicit role and risk mappings for shortened tools.
+- Retained servers check that an alias still belongs to its original registration after a catalog refresh.
+- Preserve restrictive risk tiers on formerly truncated names until an exact replacement mapping is configured. Keep role grants scoped to the advertised name.
+
+## [0.9.8] - 2026-12-23
+
+### Added
+- Use `Legion::MCP::Server.for_tools(identity:, names:)` for an in-process job with a trusted identity and an explicit list of registered tools. Each session rechecks tool registration and role and risk policy before listing and invocation. Newly registered tools require a fresh session.
+- Keep the calling job’s trace and identity separate from the shared server. Creating a scoped session leaves global discovery, embeddings and the registry untouched.
+- Accept a block on `for_tools` to check that a job is still current. An expired job cannot list or run tools, or receive a result that arrived after its owner changed.
+
+### Fixed
+- Preserve ISO 8601 event timestamps in MCP tool, client and governance audit messages. Transport supplies an integer AMQP publication timestamp so Bunny can encode each delivery.
+
+## [0.9.7] - 2026-12-22
+
+### Fixed
+- Publish the shared MCP server before warming embeddings so other callers can use the configured SDK server during warmup.
+- Build tool vectors outside the publication lock. Readers use the same snapshot for the index and its embedder. Discard stale builds after reset.
+- Connect through the MCP SDK before listing tools. Keep remote I/O outside pool and connection locks, and let concurrent readers use the last complete tool list.
+- Withdraw a server before disconnecting its client. A disconnect closes the session even while its first catalog is being verified.
+
 ## [0.9.6] - 2026-12-21
 
 ### Fixed

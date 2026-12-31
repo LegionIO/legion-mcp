@@ -52,9 +52,9 @@ RSpec.describe Legion::MCP::GapDetector do
   # detect_unmatched_intents
   # ---------------------------------------------------------------------------
   describe '.detect_unmatched_intents' do
-    it 'returns empty when Observer not defined' do
+    it 'surfaces a missing required Observer module' do
       hide_const('Legion::MCP::Observer')
-      expect(described_class.detect_unmatched_intents).to eq([])
+      expect { described_class.detect_unmatched_intents }.to raise_error(NameError)
     end
 
     it 'returns empty when no unmatched intents exist' do
@@ -122,9 +122,9 @@ RSpec.describe Legion::MCP::GapDetector do
   # detect_high_failure_tools
   # ---------------------------------------------------------------------------
   describe '.detect_high_failure_tools' do
-    it 'returns empty when Observer not defined' do
+    it 'surfaces a missing required Observer module' do
       hide_const('Legion::MCP::Observer')
-      expect(described_class.detect_high_failure_tools).to eq([])
+      expect { described_class.detect_high_failure_tools }.to raise_error(NameError)
     end
 
     it 'returns empty when no tools have high failure rates' do
@@ -172,9 +172,9 @@ RSpec.describe Legion::MCP::GapDetector do
   # detect_stale_candidates
   # ---------------------------------------------------------------------------
   describe '.detect_stale_candidates' do
-    it 'returns empty when PatternStore not defined' do
+    it 'surfaces a missing required PatternStore module' do
       hide_const('Legion::MCP::Patterns::Store')
-      expect(described_class.detect_stale_candidates).to eq([])
+      expect { described_class.detect_stale_candidates }.to raise_error(NameError)
     end
 
     it 'returns empty when no candidates exist' do

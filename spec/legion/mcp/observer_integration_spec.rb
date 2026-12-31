@@ -6,6 +6,64 @@ require 'legion/mcp'
 RSpec.describe Legion::MCP::Server do
   before(:each) { Legion::MCP::Observer.reset! }
 
+  describe 'SDK completion instrumentation' do
+    let(:handler) do
+      Class.new do
+        def self.tool_name = 'legion_probe'
+        def self.description = 'Return the requested work outcome'
+        def self.input_schema = { properties: { intent: { type: 'string' } }, required: ['intent'] }
+        def self.call(intent:, **) = { results: { success: intent == 'complete' } }
+      end
+    end
+
+    def invoke(server:, arguments:)
+      params = { name: handler.tool_name, arguments: arguments }
+      request = Legion::JSON.dump({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: params })
+      Legion::JSON.load(server.handle_json(request)).fetch(:result)
+    end
+
+    it 'keeps an existing request wrapper and installs observation only once across builds' do
+      config = ::MCP.configuration
+      previous = config.around_request
+      events = []
+      config.around_request = lambda do |data, &request|
+        events << data[:method]
+        request.call
+      end
+      tool = Legion::MCP::ToolAdapter.from_legion_tool(handler)
+      allow(described_class).to receive(:tool_registry).and_return([tool])
+      described_class.build
+      host = described_class.build
+      expect(invoke(server: host, arguments: { intent: 'fail' })[:isError]).to be(true)
+      expect(events).to eq(['tools/call'])
+      expect(Legion::MCP::Observer.recent.map { |entry| entry[:success] }).to eq([false])
+    ensure
+      config.around_request = previous if config
+    end
+
+    it 'records returned errors once in the host and request-local SDK, preserving validation errors and later successes' do
+      tool = Legion::MCP::ToolAdapter.from_legion_tool(handler)
+      allow(described_class).to receive(:tool_registry).and_return([tool])
+      allow(Legion::MCP::Observer).to receive(:record_intent_with_result)
+      allow(Legion::MCP::Audit).to receive(:emit_tool_call)
+      host = described_class.build
+      local = MCP::Server.new(name: 'legion', version: Legion::MCP::VERSION, tools: [tool])
+      [host, local].each do |server|
+        expect(invoke(server: server, arguments: { intent: 'fail' })[:isError]).to be(true)
+        expect(invoke(server: server, arguments: {})[:isError]).to be(true)
+        expect(invoke(server: server, arguments: { intent: 'complete' })[:isError]).to be(false)
+      end
+
+      expect(Legion::MCP::Observer.recent.map { |entry| entry.values_at(:success, :error) }).to eq(
+        [[false, :tool_error], [false, :missing_required_arguments], [true, nil]] * 2
+      )
+      expect(Legion::MCP::Observer).to have_received(:record_intent_with_result).with(
+        hash_including(intent: 'fail', success: false)
+      ).twice
+      expect(Legion::MCP::Audit).to have_received(:emit_tool_call).with(hash_including(status: :error)).twice
+    end
+  end
+
   describe '.wire_observer' do
     context 'when method is tools/call with a tool_name' do
       let(:data) do
@@ -53,6 +111,15 @@ RSpec.describe Legion::MCP::Server do
         entry = Legion::MCP::Observer.recent(1).last
         expect(entry[:success]).to be true
       end
+    end
+
+    it 'records cancelled and unfinished calls as failures' do
+      { cancelled: true, tool_returned: false }.each do |marker, value|
+        described_class.wire_observer(method: 'tools/call', tool_name: 'legion_probe', tool_arguments: {}, marker => value)
+      end
+      expect(Legion::MCP::Observer.recent.map { |entry| entry.values_at(:success, :error) }).to eq(
+        [[false, :cancelled], [false, :incomplete]]
+      )
     end
 
     context 'when error is present' do

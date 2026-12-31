@@ -4,7 +4,7 @@
 
 This gem is a **core Legion library**, not a LEX extension. It does not provide a general-purpose LLM host, an HTTP deployment platform, or a complete authentication/authorization deployment by itself.
 
-- **Source version:** 0.9.6
+- **Source version:** 0.9.14
 - **Ruby:** >= 3.4
 - **License:** Apache-2.0
 - **Source:** [LegionIO/legion-mcp](https://github.com/LegionIO/legion-mcp)
@@ -14,7 +14,7 @@ This gem is a **core Legion library**, not a LEX extension. It does not provide 
 Add the gem to the application bundle:
 
 ```ruby
-gem 'legion-mcp', '~> 0.9', '>= 0.9.6'
+gem 'legion-mcp', '~> 0.9', '>= 0.9.14'
 ```
 
 Then install:
@@ -81,6 +81,53 @@ legionio serve mcp http --host 127.0.0.1 --port 9393
 
 Remote tools are separate registry entries created by the federation client with `dispatch_type: :mcp_remote`. They are not part of the ten-tool built-in registry.
 
+### Registry names and upgrades
+
+The SDK lists each native tool once under its dotted name, such as
+`legion.tools`. The model registry keeps its provider-compatible name,
+such as `legion_tools`. Earlier SDK builds could repeat a native tool under
+a provider name after a refresh. For SDK roles and jobs, use the native
+name returned by `tools/list`. A separately registered underscore name
+belongs to its own handler and keeps its own grants.
+
+Registry rebuilds construct adapters once and publish a complete replacement. Recoverable
+schema I/O failures are logged and skipped while neighboring tools remain available;
+programming errors abort publication and preserve the prior registry. An unchanged
+registration keeps its existing scoped grant across a rebuild.
+
+Host discovery owns its runner registrations. Removing or replacing a
+registration withdraws it from existing sessions immediately. Incremental
+discovery retains unrelated SDK tools and unchanged grants. Open a new
+session for the replacement.
+
+The summary, category, intent and schema requests to `legion.tools` use
+the same current registrations and grants as this session's `tools/list`.
+An empty summary category has an empty list and a zero count. Use
+`tools/list` for the full inventory, including tools without a category.
+
+Use the name returned by `tools/list` for the caller's session. When registry
+names share a 64-character prefix, the server now keeps each tool distinct.
+Valid short names take priority. A longer or conflicting name receives a
+stable suffix derived from its full registration. The remote server still
+receives the original name.
+
+Before upgrading, compare explicit role lists, risk mappings, deferred
+loading overrides and job grants with the tool names in the new catalog.
+An old truncated name can correspond to several tools. Confirm its intended
+owner before updating a grant. A changed registration requires a fresh
+session. Listing or renaming a tool never registers an additional runner.
+For names that change, a stricter legacy risk tier still applies until you
+set an explicit tier for the new name. A lower legacy tier grants no extra access.
+
+A LegionIO host owns runner enumeration, exposure and tool synthesis during its boot
+and reload lifecycle. MCP consumes those published Settings entries. The companion
+[LegionIO #265](https://github.com/LegionIO/LegionIO/pull/265) corrects host-generated
+runner failure classification before serialization; older host-generated text cannot
+be reclassified by MCP. Standalone MCP needs no LegionIO host. It serves built-ins and
+published Settings entries, with a legacy runner fallback when extension objects are
+supplied without host discovery. That fallback respects explicit runner/extension
+`mcp_tools?` choices and function exposure; `remote_invocable?` controls a separate surface.
+
 Every MCP tool descriptor has an `inputSchema`. Deferred descriptors may omit optional metadata, but they do not omit the schema or required arguments.
 
 When a tool declares an integer argument, Legion accepts a quoted decimal integer such as `"2"` and passes `2` to the handler. The same rule applies to declared object properties and array items. Numeric identifiers stay strings when the schema permits strings. The MCP SDK still enforces required fields, ranges, enums and other constraints.
@@ -119,8 +166,12 @@ Schema resolution is evaluated against the identity-scoped, governed tool regist
 
 ### Tool embedding reuse
 
-Concurrent calls to `Legion::MCP.server` share one server build. When Legion LLM
-is running, MCP embeds the first tool to identify the active model, embedding
+Concurrent calls to `Legion::MCP.server` share one SDK server build. The builder
+publishes the configured server before warming the embedding index. Other
+callers can use it during warmup. Readers use a complete snapshot of the index
+and its embedder while a replacement is built. Resetting the index discards pending results.
+
+When Legion LLM is running, MCP embeds the first tool to identify the active model, embedding
 space and vector width. It looks up the catalog in the optional host cache
 by content hash and model, then embeds only the remaining misses. A fully
 cached catalog needs one routed request, which the router may serve from
@@ -213,7 +264,10 @@ Legion::Settings.validate!
 
 The full self-generation payload also contains tiering, validation, approval, hot-registration, corroboration, runner/extension output, and GitHub settings in `Legion::MCP::Settings.codegen`. Self-generation is disabled by default. Enabling it publishes detected gaps to the Legion transport when that integration is present; it does not itself generate, validate, bundle, or merge code synchronously in an MCP request.
 
-The global `tool_cache_ttl`, `connect_timeout`, and `call_timeout` keys are declared defaults, but the current federation wrapper does not read them. `Client::Connection` currently uses its fixed 300-second tool-cache constant; do not rely on those global keys to change transport behavior.
+`tool_cache_ttl` controls the remote tool catalog lifetime in seconds (default 300),
+measured with monotonic time. Changes apply when the next complete catalog is published.
+The declared `connect_timeout` and `call_timeout` defaults are not yet applied by this
+wrapper; configure timeouts at the selected transport boundary.
 
 ## Authentication and governance boundaries
 
@@ -243,7 +297,33 @@ server = Legion::MCP.server_for(
 
 The gem provides tool-level filtering and optional audit events. Deployment-level TLS, proxy policy, token delivery, network isolation, and the trustworthiness of an externally supplied identity remain application responsibilities.
 
+Structured runner failures become MCP tool errors and failed observations. Adapters recognize
+explicit `success: false`, error markers and failure statuses, including nested `result`,
+`results` and `structuredContent` hash envelopes. Partial output and native MCP content stay
+available to the caller. Plain text, collections of records and command exit codes remain data.
+Returned SDK tool errors do not count as successful learning observations. Native SDK responses,
+`structuredContent` and `_meta` survive the loaded, discovered, catalog, task and remote
+boundaries. Ordinary text remains opaque.
+
+The `mcp.audit` exchange publishes tool, client and governance events with an
+ISO 8601 `timestamp` in the JSON body. The AMQP `timestamp` property records
+publication time in integer Unix seconds.
+
 Revocation and regrant apply to tools already registered on a retained server. Rebuild the server when its available tool set changes. Direct Ruby APIs such as `TierRouter.route` execute outside the SDK `tools/call` wrapper and are not an authorization boundary for untrusted requests.
+
+### Tools for one job
+
+After the host has registered its tools, use `Legion::MCP::Server.for_tools` to give an in-process job a fixed set of tools. Supply the verified identity and the exact tool names permitted for this operation.
+
+```ruby
+session = Legion::MCP::Server.for_tools(
+  identity: verified_identity,
+  names: permitted_names,
+  conversation_id: job.id.to_s
+) { job.current? }
+```
+
+The optional block lets the host expire access when the job ends or the owner changes. The SDK checks it when listing tools and before and after a call. A late result is withheld. A new tool registration requires a fresh session. Session creation reuses the catalog without changing the shared server or rebuilding embeddings.
 
 ## Federation with remote MCP servers
 
@@ -266,7 +346,9 @@ The client supports configured `stdio`, `http`, and `streamable_http` server ent
 }
 ```
 
-The registry APIs are available for application integration:
+Creating the local SDK server does not register remote clients. A host can load
+configured servers with `Client.boot` or add a server explicitly. Neither action
+opens the connection.
 
 ```ruby
 require 'legion/mcp'
@@ -282,19 +364,27 @@ Legion::MCP::Client.register(
 Legion::MCP::Client.shutdown
 ```
 
-`Pool.all_tools` is intended to fetch healthy-server catalogs and register
-remote entries as `:mcp_remote`. In the 0.9.3 wrapper, do not treat it as a
-working connectivity probe: the current pool/connection path can recursively
-lock while creating a connection, and the connection path does not perform the
-MCP SDK `connect` handshake before its first request. These are known
-federation limitations of this release, so test the selected MCP SDK transport
-and remote service in the target deployment before relying on federation.
+`Legion::MCP::Client::Pool.all_tools` lists tools from healthy servers and registers
+remote entries as `:mcp_remote`. With registered servers, the first listing and
+the first read after cache expiry run synchronously. During a refresh, concurrent
+readers get the last complete list, or an empty list
+if the first listing is still in progress. A pool reset detaches old connections
+before closing them. Shutdown and deregistration withdraw owned catalog entries before
+closing transports. A successful refresh removes withdrawn tools; a failed refresh
+retains the last complete catalog. Repeated unchanged listings preserve registration
+identity. Symbol and string server identifiers address the same server. A response
+from a retired connection or older catalog cannot republish its entries.
+
+If a tool call overlaps another operation on a connected HTTP client, the call uses
+a temporary session with its own trace headers. A busy stdio connection raises
+`Legion::MCP::Client::ConnectionError` because the child process has one response
+reader. Verify your selected transport with the remote service before deployment.
 
 ## Tiered routing and learned patterns
 
 `Legion::MCP::TierRouter.route` is a local confidence gate over stored tool chains. It is not an automatic local/cloud LLM router:
 
-- **Tier 0** (`confidence >= 0.8`): after context guards pass, execute the cached tool chain locally and return its response.
+- **Tier 0** (`confidence >= 0.8`): after context guards pass, execute the cached tool chain locally and return its response. A returned failure or recoverable tool exception stops the chain, records a miss and returns the partial result with `success: false`; `legion.do` returns a tool error without replaying completed work.
 - **Tier 1** (`0.6 <= confidence < 0.8`, or a guard fails): return pattern metadata with `response: nil` and a reason for escalation.
 - **Tier 2** (no matching pattern or `confidence < 0.6`): return `response: nil` with a reason.
 

@@ -61,6 +61,37 @@ RSpec.describe Legion::MCP::ToolAdapter do
       response = adapted.call
       expect(response).to be_a(MCP::Tool::Response)
     end
+
+    it 'preserves the entire failure payload and marks explicit runner failures as tool errors' do
+      adapted = described_class.from_legion_tool(tool_class)
+      [
+        { success: false, status: 'error', turns: 1, transcript: [{ content: 'partial' }], error: { code: 'dispatch_failed' } },
+        { 'success' => false }, { status: :failed }, { 'status' => 'error' }, { status: 'task.blocked' },
+        { success: true, result: { success: false } }, { 'results' => { 'result' => { 'status' => 'task.failed' } } },
+        { error: 'unavailable' }, { 'isError' => true }
+      ].each do |receipt|
+        allow(tool_class).to receive(:call).and_return(receipt.freeze)
+        response = adapted.call
+        expect(response.error?).to be(true), receipt.inspect
+        expect(response.content).to eq([{ type: 'text', text: Legion::JSON.dump(receipt) }])
+      end
+    end
+
+    it 'keeps false values, ordinary text, nonzero exits and unrelated records as data' do
+      adapted = described_class.from_legion_tool(tool_class)
+      [false, { result: false }, { error: false }, { status: :success, exit_status: 1 },
+       { success: true, results: [{ success: false }] }, { history: { status: 'error' } },
+       { content: [{ type: 'text', text: '{"success":false}' }] }].each do |receipt|
+        allow(tool_class).to receive(:call).and_return(receipt)
+        expect(adapted.call.error?).to be(false), receipt.inspect
+      end
+    end
+
+    it 'preserves a native SDK response including its error bit' do
+      response = MCP::Tool::Response.new([{ type: 'text', text: 'partial' }], error: true)
+      allow(tool_class).to receive(:call).and_return(response)
+      expect(described_class.from_legion_tool(tool_class).call).to equal(response)
+    end
   end
 
   describe '.from_registry_entry' do

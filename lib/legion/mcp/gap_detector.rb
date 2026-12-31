@@ -27,9 +27,7 @@ module Legion
       end
 
       def detect_unmatched_intents
-        return [] unless defined?(Observer)
-
-        recent = Observer.recent_intents(200)
+        recent = Legion::MCP::Observer.recent_intents(200)
         unmatched = recent.select { |r| r[:matched_tool].nil? || r[:matched_tool] == 'none' }
 
         grouped = unmatched.group_by { |r| normalize_intent(r[:intent]) }
@@ -50,9 +48,7 @@ module Legion
       end
 
       def detect_high_failure_tools
-        return [] unless defined?(Observer)
-
-        stats = Observer.all_tool_stats
+        stats = Legion::MCP::Observer.all_tool_stats
         stats.filter_map do |tool_name, tool_stat|
           next unless tool_stat
           next if tool_stat[:call_count] < 5
@@ -74,9 +70,7 @@ module Legion
       end
 
       def detect_stale_candidates
-        return [] unless defined?(Patterns::Store)
-
-        candidates = Patterns::Store.candidates
+        candidates = Legion::MCP::Patterns::Store.candidates
 
         candidates.filter_map do |intent_hash, entry|
           next if entry[:count] < 2
@@ -94,7 +88,7 @@ module Legion
       end
 
       def normalize_intent(text)
-        text.to_s.strip.downcase.gsub(/\s+/, ' ')
+        Legion::MCP::Utils.normalize_intent(text: text)
       end
 
       def calculate_priority(count, type)
