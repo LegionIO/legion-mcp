@@ -1,5 +1,10 @@
 # legion-mcp Changelog
 
+## [0.9.16] - 2027-01-01
+
+### Fixed
+- Cover request-local SDK OAuth authentication forwarding through retained tool adapters, including distinct callers, anonymous requests and forged wire context. Verified human task binding remains unavailable until a trusted human principal source is established.
+
 ## [0.9.15] - 2027-01-01
 
 ### Fixed
