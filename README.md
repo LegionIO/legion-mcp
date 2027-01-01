@@ -62,10 +62,11 @@ legionio serve mcp http --host 127.0.0.1 --port 9393
 
 ## What is registered by default
 
-`Legion::MCP::Server::MCP_SPECIFIC_TOOLS` is the authoritative built-in MCP registry. It contains these ten tools:
+`Legion::MCP::Server::MCP_SPECIFIC_TOOLS` is the authoritative built-in MCP registry. It contains these eleven tools:
 
 | Tool | Purpose |
 | --- | --- |
+| `legion.run_task` | Dispatch a task through Host Ingress using extension.runner.function notation. |
 | `legion.plan` | Rank matching tools into an ordered plan; an optional narrative is generated only when a Legion LLM integration is available. |
 | `legion.tools` | Discover tools by category or intent, or resolve full schemas by name. |
 | `legion.structural_index` | Query the precomputed extension, runner, actor, and tool index. |
@@ -77,9 +78,21 @@ legionio serve mcp http --host 127.0.0.1 --port 9393
 | `legion.skill.invoke` | Invoke a skill for a conversation. |
 | `legion.skill.cancel` | Cancel an active skill run. |
 
-`lib/legion/mcp/tools_loader.rb` requires additional tool classes, including `legion.run_task` and Legion Data CRUD classes, so those constants are available to the Ruby process. Loading a class does **not** make it a default MCP catalog entry. Extension-owned and runner-derived tools are added only when the Legion settings/extension registry and exposure rules provide them; data-backed tools also require their corresponding runtime services.
+`lib/legion/mcp/tools_loader.rb` requires additional tool classes, including Legion Data CRUD classes, so those constants are available to the Ruby process. Loading a class does **not** make it a default MCP catalog entry. Extension-owned and runner-derived tools are added only when the Legion settings/extension registry and exposure rules provide them; data-backed tools also require their corresponding runtime services.
 
-Remote tools are separate registry entries created by the federation client with `dispatch_type: :mcp_remote`. They are not part of the ten-tool built-in registry.
+`legion.run_task` needs no client-side tool registration when connecting to a server built
+with this version. After upgrading, rebuild the memoized server (restart the host or call
+`Legion::MCP.reset!` before selecting a new server). On that selected connection, request
+`tools/list`, then call `legion.tools` with
+`{"tool_names":["legion.run_task"],"schema":true}`. Both paths expose the required string
+`task` and optional object `params`; neither advertises identity or session controls.
+A scoped `Server.for_tools` session must explicitly include `legion.run_task` in its
+trusted `names:` grant. Role/risk policy can still withhold it. The SDK protocol specs
+exercise both schema paths locally; this does not establish a deployed client's inventory
+or authorize a live task. Execution still requires the Host Ingress integration and the
+target runner's services.
+
+Remote tools are separate registry entries created by the federation client with `dispatch_type: :mcp_remote`. They are not part of the eleven-tool built-in registry.
 
 ### Registry names and upgrades
 

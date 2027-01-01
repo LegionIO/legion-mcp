@@ -29,6 +29,7 @@ module Legion
       # MCP-specific tools not owned by any extension.
       # All extension-owned tools are discovered via Legion::Settings::Extensions.
       MCP_SPECIFIC_TOOLS = [
+        Legion::MCP::Tools::RunTask,
         Legion::MCP::Tools::PlanAction,
         Legion::MCP::Tools::DiscoverTools,
         Legion::MCP::Tools::StructuralIndexTool,

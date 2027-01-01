@@ -34,6 +34,22 @@ RSpec.describe Legion::MCP::Server do
 
 
 
+    it 'lists the runnable task schema and resolves it through discovery without custom registration' do
+      client = described_class.build(warm_embeddings: false)
+      rpc = lambda do |method, params|
+        request = Legion::JSON.dump(jsonrpc: '2.0', id: 1, method: method, params: params)
+        Legion::JSON.load(client.handle_json(request)).fetch(:result)
+      end
+      descriptor = rpc.call('tools/list', {}).fetch(:tools).find { |entry| entry[:name] == 'legion.run_task' }
+      expect(descriptor.fetch(:inputSchema)).to include(required: ['task'], properties: hash_including(
+        task: hash_including(type: 'string'), params: hash_including(type: 'object')
+      ))
+      response = rpc.call('tools/call', { name: 'legion.tools', arguments: { tool_names: ['legion.run_task'], schema: true } })
+      expect(response[:isError]).to be(false)
+      resolved = Legion::JSON.load(response.fetch(:content).first.fetch(:text)).fetch(:schemas)
+      expect(resolved).to contain_exactly(hash_including(name: 'legion.run_task', inputSchema: descriptor.fetch(:inputSchema)))
+    end
+
     context 'with governance enabled' do
       before do
         allow(Legion::Settings).to receive(:dig).and_return(nil)

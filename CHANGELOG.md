@@ -3,6 +3,7 @@
 ## [0.9.15] - 2027-01-01
 
 ### Fixed
+- Advertise `legion.run_task` in the built-in MCP inventory with its existing task and params schema; clients can resolve it through `legion.tools`.
 - Forward request-local MCP SDK context separately to adapted tools that explicitly accept `server_context:`. Keep session context out of ordinary tool payloads and advertised argument schemas.
 
 ## [0.9.14] - 2026-12-31

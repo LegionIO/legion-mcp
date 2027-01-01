@@ -61,7 +61,7 @@ The in-process reset in `spec/spec_helper.rb` is test isolation, not proof of re
 
 ## Registry and protocol contracts
 
-- `Server::MCP_SPECIFIC_TOOLS` defines ten built-ins: `legion.plan`, `legion.tools`,
+- `Server::MCP_SPECIFIC_TOOLS` defines eleven built-ins: `legion.run_task`, `legion.plan`, `legion.tools`,
   `legion.structural_index`, `legion.tool_audit`, `legion.state_diff`, `legion.search_sessions`,
   and `legion.skill.list`, `.describe`, `.invoke`, `.cancel`.
 - `tools_loader.rb` also requires `legion.do` and job/CRUD classes. Their presence as Ruby
