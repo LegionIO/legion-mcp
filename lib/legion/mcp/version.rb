@@ -2,6 +2,6 @@
 
 module Legion
   module MCP
-    VERSION = '0.9.14'
+    VERSION = '0.9.16'
   end
 end

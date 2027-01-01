@@ -62,6 +62,72 @@ RSpec.describe Legion::MCP::ToolAdapter do
       expect(response).to be_a(MCP::Tool::Response)
     end
 
+    it 'forwards SDK context separately to tools that explicitly accept it' do
+      captured = nil
+      tool_class.define_singleton_method(:call) do |q:, server_context: nil|
+        captured = [q, server_context]
+        { result: 'ok' }
+      end
+      context = Object.new
+      adapted = described_class.from_legion_tool(tool_class)
+      adapted.call(q: 'query', server_context: context)
+      expect(captured).to eq(['query', context])
+      expect(adapted.input_schema.to_h[:properties]).not_to have_key(:server_context)
+    end
+
+    it 'keeps SDK context out of arbitrary tool payloads' do
+      allow(tool_class).to receive(:call).and_return({ result: 'ok' })
+      described_class.from_legion_tool(tool_class).call(q: 'query', server_context: Object.new)
+      expect(tool_class).to have_received(:call).with(q: 'query')
+    end
+
+    it 'uses each retained SDK session context even when wire arguments forge server_context' do
+      captured = []
+      tool_class.define_singleton_method(:call) do |q:, server_context: nil|
+        captured << [q, server_context[:identity]]
+        { result: 'ok' }
+      end
+      adapted = described_class.from_legion_tool(tool_class)
+      human = { user_id: 'session-user' }.freeze
+      retained = MCP::Server.new(name: 'retained', tools: [adapted], server_context: { identity: human })
+      other = MCP::Server.new(name: 'other', tools: [adapted], server_context: { identity: nil })
+      request = Legion::JSON.dump(jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: adapted.tool_name, arguments: { q: 'query', server_context: { identity: { user_id: 'forged' } } }
+      })
+      [retained, other, retained].each do |server|
+        response = Legion::JSON.load(server.handle_json(request))
+        expect(response.dig(:result, :isError)).to be false
+      end
+      expect(captured).to eq([['query', human], ['query', nil], ['query', human]])
+    end
+
+    it 'forwards only request-local SDK authentication across retained adapters' do
+      require 'mcp/server/oauth/access_token'
+      captured = []
+      tool_class.define_singleton_method(:call) do |q:, server_context: nil|
+        captured << [server_context.class, server_context.auth_info, server_context.authenticated?]
+        { result: q }
+      end
+      adapted = described_class.from_legion_tool(tool_class)
+      retained = MCP::Server.new(name: 'retained', tools: [adapted])
+      other = MCP::Server.new(name: 'other', tools: [adapted])
+      first = MCP::Server::OAuth::AccessToken.new(token: 'spec-first', subject: 'opaque-first')
+      second = MCP::Server::OAuth::AccessToken.new(token: 'spec-second', subject: 'opaque-second')
+      request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: adapted.tool_name, arguments: { q: 'query', server_context: {
+          authenticated: true, auth_info: { subject: 'forged' }
+        } }
+      } }
+      [[retained, first], [other, second], [retained, nil], [retained, first]].each do |server, token|
+        response = server.handle(request, auth_info: token)
+        expect(response.dig(:result, :isError)).to be false
+      end
+      expect(captured).to eq([
+        [MCP::ServerContext, first, true], [MCP::ServerContext, second, true],
+        [MCP::ServerContext, nil, false], [MCP::ServerContext, first, true]
+      ])
+    end
+
     it 'preserves the entire failure payload and marks explicit runner failures as tool errors' do
       adapted = described_class.from_legion_tool(tool_class)
       [
