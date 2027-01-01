@@ -1,5 +1,10 @@
 # legion-mcp Changelog
 
+## [0.9.15] - 2027-01-01
+
+### Fixed
+- Forward request-local MCP SDK context separately to adapted tools that explicitly accept `server_context:`. Keep session context out of ordinary tool payloads and advertised argument schemas.
+
 ## [0.9.14] - 2026-12-31
 
 ### Fixed

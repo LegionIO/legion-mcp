@@ -14,7 +14,12 @@ module Legion
 
         def from_legion_tool(tool_class, safe_name: sanitize_tool_name(tool_class.tool_name), **)
           log.debug("[mcp][adapter] action=from_legion_tool tool=#{safe_name}")
-          adapter = build_adapter(name: safe_name, description: tool_class.description, schema: tool_class.input_schema) do |arguments|
+          context_keyword = tool_class.respond_to?(:call) && tool_class.method(:call).parameters.any? do |type, name|
+            %i[key keyreq].include?(type) && name == :server_context
+          end
+          adapter = build_adapter(name: safe_name, description: tool_class.description,
+                                  schema: tool_class.input_schema) do |arguments, context|
+            arguments = arguments.merge(server_context: context) if context_keyword
             result_to_response(tool_class.call(**arguments))
           rescue NameError, TypeError, ArgumentError, FrozenError
             raise
@@ -55,8 +60,8 @@ module Legion
           adapter.tool_name(name)
           adapter.description(description)
           adapter.input_schema(Legion::MCP::ToolInputSchema.wrap(schema: schema || { properties: {} }))
-          adapter.define_singleton_method(:call) do |**params|
-            handler.call(Legion::MCP::ToolInputSchema.normalize(arguments: params, schema: input_schema))
+          adapter.define_singleton_method(:call) do |server_context: nil, **params|
+            handler.call(Legion::MCP::ToolInputSchema.normalize(arguments: params, schema: input_schema), server_context)
           end
           adapter
         end
