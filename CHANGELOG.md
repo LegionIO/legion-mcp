@@ -1,5 +1,10 @@
 # legion-mcp Changelog
 
+## [0.9.15] - 2027-01-01
+
+### Changed
+- Enable `codegen.self_generate.enabled` by default while preserving an explicit `false` override. Loading MCP does not run a generation cycle or write generated files; existing gap publication and downstream task execution remain unchanged.
+
 ## [0.9.14] - 2026-12-31
 
 ### Fixed

@@ -38,6 +38,10 @@ RSpec.describe 'MCP core-library settings boot' do
           configured_key: Legion::MCP::Auth.authenticate('configured-boot-key')[:authenticated],
           unknown_key: Legion::MCP::Auth.authenticate('unknown-boot-key')[:authenticated],
           self_generation: Legion::MCP::SelfGenerate.enabled?,
+          generation_cycles: Legion::MCP::SelfGenerate.cycle_count,
+          generated_files: Dir.exist?(File.join(Dir.home, '.legionio', 'generated')),
+          auth_enabled: Legion::Settings.dig(:mcp, :auth, :enabled),
+          require_auth: Legion::Settings.dig(:mcp, :auth, :require_auth),
           revoked: denied.dig(:result, :isError)
         })
       RUBY
@@ -54,8 +58,22 @@ RSpec.describe 'MCP core-library settings boot' do
     result = boot_mcp
 
     expect(result.fetch(:tools)).to include('legion.tools', 'legion.skill.describe')
+    expect(result.fetch(:self_generation)).to be true
+    expect(result.fetch(:generation_cycles)).to eq(0)
+    expect(result.fetch(:generated_files)).to be false
+    expect(result.fetch(:auth_enabled)).to be false
+    expect(result.fetch(:require_auth)).to be false
     expect(result.fetch(:unknown_key)).to be false
     expect(result.fetch(:revoked)).to be true
+  end
+
+  it 'preserves an explicit self-generation false loaded before MCP' do
+    result = boot_mcp(config: { codegen: { self_generate: { enabled: false } } })
+
+    expect(result.fetch(:self_generation)).to be false
+    expect(result.fetch(:generation_cycles)).to eq(0)
+    expect(result.fetch(:generated_files)).to be false
+    expect(result.fetch(:tools)).to include('legion.tools')
   end
 
   it 'preserves loaded configuration through core payload merges and schema validation' do

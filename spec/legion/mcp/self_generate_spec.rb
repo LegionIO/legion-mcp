@@ -14,7 +14,7 @@ RSpec.describe Legion::MCP::SelfGenerate do
   end
 
   describe '.enabled?' do
-    it 'returns false by default' do
+    it 'returns false when the setting is absent' do
       allow(Legion::Settings).to receive(:dig).and_return(nil)
       expect(described_class.enabled?).to be false
     end

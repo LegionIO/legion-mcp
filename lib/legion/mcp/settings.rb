@@ -50,7 +50,7 @@ module Legion
 
       def self_generate_defaults
         {
-          enabled:            false,
+          enabled:            true,
           cycle_interval:     300,
           cooldown_seconds:   300,
           max_gaps_per_cycle: 5,

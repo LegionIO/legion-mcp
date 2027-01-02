@@ -243,7 +243,7 @@ Application configuration is normally supplied through the Legion settings loade
   },
   "codegen": {
     "self_generate": {
-      "enabled": false,
+      "enabled": true,
       "cycle_interval": 300,
       "cooldown_seconds": 300,
       "max_gaps_per_cycle": 5
@@ -262,7 +262,7 @@ require 'legion/mcp'
 Legion::Settings.validate!
 ```
 
-The full self-generation payload also contains tiering, validation, approval, hot-registration, corroboration, runner/extension output, and GitHub settings in `Legion::MCP::Settings.codegen`. Self-generation is disabled by default. Enabling it publishes detected gaps to the Legion transport when that integration is present; it does not itself generate, validate, bundle, or merge code synchronously in an MCP request.
+The full self-generation payload also contains tiering, validation, approval, hot-registration, corroboration, runner/extension output, and GitHub settings in `Legion::MCP::Settings.codegen`. Self-generation is enabled by default; set `codegen.self_generate.enabled=false` to disable it explicitly. Loading MCP does not run a generation cycle or write generated files. A scheduled or explicitly invoked cycle publishes detected gaps to the Legion transport when that integration is present; it does not itself generate, validate, bundle, or merge code synchronously in an MCP request.
 
 `tool_cache_ttl` controls the remote tool catalog lifetime in seconds (default 300),
 measured with monotonic time. Changes apply when the next complete catalog is published.
